@@ -57,6 +57,9 @@ Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
   on macOS, `brew install mingw-w64`). Output: `build/ujapi.exe` and
   `build/ujapi.dll`.
 - Windows: `cmake -B build -A Win32 && cmake --build build --config Release`.
+- A release: `./release.sh` builds and publishes `ujapi.exe` and
+  `ujapi.dll` on GitHub as the next version (`v0.0.N`), tagged on the
+  pushed HEAD.
 - Vulkan's shaders are SPIR-V made from the same HLSL as Direct3D 11's:
   after changing `src/d3d11/hlsl.cpp`, `tools/spirv.sh` makes
   `src/vk/spirv.h` again (it's committed; needs `glslang`, on macOS
