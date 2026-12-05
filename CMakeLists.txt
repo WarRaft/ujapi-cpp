@@ -38,8 +38,10 @@ add_library(ujapi_dll SHARED
     src/d3d11/direct3d.cpp
     src/d3d11/device.cpp
     src/d3d11/resources.cpp
+    src/d3d11/frame.cpp
     src/d3d11/gpu.cpp
-    src/d3d11/ffp.cpp)
+    src/d3d11/hlsl.cpp
+    src/vk/vk.cpp)
 set_target_properties(ujapi_dll PROPERTIES OUTPUT_NAME ujapi PREFIX "")
 target_link_libraries(ujapi_dll PRIVATE d2d1 dwrite gdi32 dxguid)
 

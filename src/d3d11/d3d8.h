@@ -24,6 +24,8 @@ namespace d11 {
 // The Direct3D 8 object, if Direct3D 11 (feature level 10.0 or later) and
 // the shader compiler are here; nullptr otherwise (logged).
 IDirect3D8 *create();
+// The same drawn by Vulkan (1.1 or later), if it's here (src/vk/vk.cpp).
+IDirect3D8 *create_vulkan();
 
 class Device;
 
@@ -74,11 +76,13 @@ class Texture final : public IDirect3DTexture8 {
     std::vector<Level> levels;
     // Changed since the GPU's copy was made.
     bool dirty = true;
-    ID3D11Texture2D *gpu = nullptr;
-    ID3D11ShaderResourceView *view = nullptr;
+    // Its GPU copy, the renderer's (Direct3D 11's texture and view, Vulkan's
+    // image): counted references.
+    IUnknown *gpu = nullptr;
+    IUnknown *view = nullptr;
     // Its GPU copy's format (DXT as BC, the rest as BGRA8).
-    DXGI_FORMAT gpu_format = DXGI_FORMAT_UNKNOWN;
-    // The batch (gpu.cpp) its GPU copy was last drawn in.
+    uint32_t gpu_format = 0;
+    // The batch its GPU copy was last drawn in.
     uint64_t batch = 0;
     // The game's fog of war (its shadows in it too): copied without them
     // when the shadows are ours.
@@ -143,8 +147,9 @@ struct Bytes {
     DWORD usage;
     DWORD fvf_or_format;
     bool dirty = true;
-    ID3D11Buffer *gpu = nullptr;
-    // The batch (gpu.cpp) its GPU copy was last drawn in.
+    // Its GPU copy, the renderer's.
+    IUnknown *gpu = nullptr;
+    // The batch its GPU copy was last drawn in.
     uint64_t batch = 0;
     ~Bytes();
     bool dynamic() const { return (usage & D3DUSAGE_DYNAMIC) != 0; }
@@ -187,8 +192,8 @@ struct Light {
     bool on = false;
 };
 
-// The GPU's objects (gpu.cpp).
-struct Gpu;
+// The renderer (frame.h).
+class Backend;
 
 class Device final : public IDirect3DDevice8 {
   public:
@@ -211,12 +216,16 @@ class Device final : public IDirect3DDevice8 {
     UINT base_vertex = 0;
     Surface *back = nullptr, *depth = nullptr;
     DWORD state_blocks = 0;
-    Gpu *gpu = nullptr;
+    Backend *gpu = nullptr;
 
     Device(IDirect3D8 *d3d, HWND window, const D3DPRESENT_PARAMETERS &p);
     ~Device();
-    // The GPU's device on the window; false: not made (logged).
+    // The renderer on the window: Direct3D 11's device, or Vulkan's; false:
+    // not made (logged).
     bool start(ID3D11Device *d, ID3D11DeviceContext *c);
+    bool start_vulkan();
+    // Full screen asked: the window made to cover its monitor.
+    void cover();
     void draw(D3DPRIMITIVETYPE type, UINT count, const Source &src);
     void clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR color, float z);
     void present();
@@ -334,12 +343,6 @@ class Device final : public IDirect3DDevice8 {
     STDMETHOD(DeletePatch)(UINT) override { return D3D_OK; }
 };
 
-// The GPU's side of a device (gpu.cpp).
-Gpu *gpu_create(Device *d, ID3D11Device *dev, ID3D11DeviceContext *ctx);
-void gpu_destroy(Gpu *g);
-// A texture's GPU copy, made or updated when it changed; nullptr: none.
-ID3D11ShaderResourceView *gpu_texture(Gpu *g, Texture *t);
-
 // Shadows of our own (the sun's, gpu.cpp): on (the game's units' round
 // ones then off), and how much of the sun a shadow takes (0 to 1).
 void set_shadows(bool on, float strength);
@@ -349,17 +352,11 @@ void set_reflections(bool on);
 // the sun they look, world units, 8 to 64): the world's opaque stages'
 // (src/hook/stages.cpp).
 void set_ao(bool ssao, bool contact, float contact_length);
-// The ambient occlusion's shaders (ffp.cpp): vs, fs_ao, fs_blur.
-extern const char *const AO_HLSL;
 bool shadows();
 // Which way our shadows fall (the last frame's sun, its light's way in the
 // world); false: we draw none.
 bool shadows_fall(float out[3]);
 
-// The fixed-function pipeline's shader for a vertex format (ffp.cpp):
-// HLSL with the entry points `vs` and `ps`, and for a transformed one
-// `vs_shadow` and `ps_shadow` (the sun's shadow map).
-std::string ffp_source(DWORD fvf, bool flat);
 
 // A vertex format's layout.
 struct Layout {

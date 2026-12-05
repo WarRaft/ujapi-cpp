@@ -14,7 +14,11 @@
 // D3D 8's pixel centres are on integers, Direct3D 11's on halves:
 // pretransformed vertices are put half a pixel right and down, transformed
 // ones too (by their clip position).
-#include "d3d8.h"
+//
+// Vulkan's (src/vk): one shader for every vertex format (generic: all the
+// inputs, which are there in U's vf), compiled to SPIR-V when ujapi is built
+// (tools/spirv.sh). Nothing of Windows here: the tool runs where it's built.
+#include "hlsl.h"
 
 #include <cstdarg>
 #include <cstdio>
@@ -45,6 +49,7 @@ cbuffer U : register(b0) {
     uint4 sc[4];
     row_major float4x4 world;
     uint4 ex;
+    uint4 vf;
 };
 struct Light { float4 d; float4 s; float4 a; float4 p; float4 dir; float4 att; float4 spot; };
 cbuffer L : register(b1) { Light lt[8]; };
@@ -498,104 +503,7 @@ float4 fs_blur(float4 fp : SV_Position) : SV_Target {
 
 namespace {
 
-void add(std::string &s, const char *f, ...) {
-    char b[512];
-    va_list a;
-    va_start(a, f);
-    vsnprintf(b, sizeof b, f, a);
-    va_end(a);
-    s += b;
-}
-
-} // namespace
-
-std::string ffp_source(DWORD fvf, bool flat) {
-    Layout l = Layout::of(fvf);
-    const char *fl = flat ? "nointerpolation " : "";
-    std::string s;
-    s += "struct In {\n";
-    s += l.rhw ? "    float4 p : POSITION;\n" : "    float3 p : POSITION;\n";
-    if (l.normal >= 0 && !l.rhw) {
-        s += "    float3 n : NORMAL;\n";
-    }
-    if (l.diffuse >= 0) {
-        s += "    float4 d : COLOR0;\n";
-    }
-    if (l.specular >= 0) {
-        s += "    float4 s : COLOR1;\n";
-    }
-    static const char *const types[5] = {"", "float", "float2", "float3", "float4"};
-    for (UINT i = 0; i < l.sets; i++) {
-        add(s, "    %s t%u : TEXCOORD%u;\n", types[l.tex_n[i]], i, i);
-    }
-    s += "};\n";
-    add(s,
-        "struct Out {\n    float4 pos : SV_Position;\n    %sfloat4 d : COLOR0;\n    %sfloat4 s : COLOR1;\n"
-        "    float4 c0 : TEXCOORD0;\n    float4 c1 : TEXCOORD1;\n    float4 c2 : TEXCOORD2;\n    float4 c3 : TEXCOORD3;\n"
-        "    float fog : TEXCOORD4;\n    float3 wpos : TEXCOORD5;\n    %sfloat4 dn : COLOR2;\n    %sfloat4 sn : COLOR3;\n};\n",
-        fl, fl, fl, fl);
-    s += COMMON;
-    // A texture set by its number, as 4 components.
-    s += "float4 tset(In i, uint k) {\n";
-    for (UINT k = 0; k < l.sets; k++) {
-        UINT n = l.tex_n[k];
-        const char *v = n == 1 ? "float4(i.t%u, 0.0, 0.0, 0.0)" : n == 2 ? "float4(i.t%u, 0.0, 0.0)" : n == 3 ? "float4(i.t%u, 0.0)" : "i.t%u";
-        char e[64];
-        snprintf(e, sizeof e, v, k);
-        add(s, "    if (k == %uu) return expand4(%s, %uu);\n", k, e, n);
-    }
-    s += "    return float4(0.0, 0.0, 1.0, 0.0);\n}\n";
-    s += R"(float4 coords(In i, uint st, float3 pe, float3 n) {
-    uint4 b = sb[st];
-    float4 c;
-    uint mode = b.z >> 16u;
-    if (mode == 1u) c = float4(n, 1.0);
-    else if (mode == 2u) c = float4(pe, 1.0);
-    else if (mode == 3u) { float3 e = normalize(pe); c = float4(e - 2.0 * dot(n, e) * n, 1.0); }
-    else c = tset(i, b.z & 0xffffu);
-    uint cnt = (b.w >> 8u) & 255u;
-    if (cnt != 0u) {
-        c = mul(c, tex[st]);
-        if ((b.w & 0x10000u) != 0u) {
-            float q = cnt == 1u ? c.x : cnt == 2u ? c.y : cnt == 3u ? c.z : c.w;
-            if (q != 0.0) c = float4(c.xy / q, c.zw);
-        }
-    }
-    return c;
-}
-Out vs(In i) {
-    Out o;
-)";
-    add(s, "    float4 dif = %s;\n", l.diffuse >= 0 ? "i.d.zyxw" : "float4(1.0, 1.0, 1.0, 1.0)");
-    add(s, "    float4 spe = %s;\n", l.specular >= 0 ? "i.s.zyxw" : "float4(0.0, 0.0, 0.0, 0.0)");
-    if (l.rhw) {
-        s += R"(    float wq = i.p.w == 0.0 ? 1.0 : 1.0 / i.p.w;
-    float x = (i.p.x + 0.5 - viewport.x) / viewport.z * 2.0 - 1.0;
-    float y = 1.0 - (i.p.y + 0.5 - viewport.y) / viewport.w * 2.0;
-    o.pos = float4(x * wq, y * wq, i.p.z * wq, wq);
-    float3 pe = float3(0.0, 0.0, i.p.z);
-    float3 n = float3(0.0, 0.0, 0.0);
-    o.wpos = float3(0.0, 0.0, 0.0);
-    float4 dn = dif;
-    float4 sn = spe;
-)";
-    } else {
-        s += R"(    float4 p4 = float4(i.p, 1.0);
-    float4 c = mul(p4, wvp);
-    c.x += c.w / viewport.z;
-    c.y -= c.w / viewport.w;
-    o.pos = c;
-    float3 pe = mul(p4, wv).xyz;
-    o.wpos = mul(p4, world).xyz;
-)";
-        if (l.normal >= 0) {
-            s += "    float3 n = mul(float4(i.n, 0.0), wv).xyz;\n"
-                 "    if ((flags.x & 8u) != 0u && dot(n, n) > 0.0) n = normalize(n);\n";
-        } else {
-            s += "    float3 n = float3(0.0, 0.0, 0.0);\n";
-        }
-        s += "    float4 dn = dif;\n    float4 sn = spe;\n";
-        s += R"(    if ((flags.x & 1u) != 0u) {
+const char *const LIGHTING = R"(    if ((flags.x & 1u) != 0u) {
         float4 md = msrc(src.x, mat_d, dif, spe);
         float4 ms = msrc(src.y, mat_s, dif, spe);
         float4 ma = msrc(src.z, mat_a, dif, spe);
@@ -656,29 +564,14 @@ Out vs(In i) {
         spe = saturate(float4(ms.rgb * asp, spe.a));
     }
 )";
-    }
-    s += R"(    o.d = dif;
-    o.s = spe;
-    o.c0 = coords(i, 0u, pe, n);
-    o.c1 = coords(i, 1u, pe, n);
-    o.c2 = coords(i, 2u, pe, n);
-    o.c3 = coords(i, 3u, pe, n);
-    o.dn = dn;
-    o.sn = sn;
-    o.fog = (flags.z & 256u) != 0u ? length(pe) : pe.z;
-    return o;
-}
-)";
-    if (!l.rhw) {
-        // The shadow pass: the vertex where the sun sees it, the first
-        // stage's coordinates for its alpha.
-        s += R"(struct SOut {
+
+const char *const SHADOW_PASS = R"(struct SOut {
     float4 pos : SV_Position;
     float4 c0 : TEXCOORD0;
 };
 SOut vs_shadow(In i) {
     SOut o;
-    float4 p4 = float4(i.p, 1.0);
+    float4 p4 = float4(i.p.xyz, 1.0);
     o.pos = mul(mul(p4, world), slight);
     o.c0 = coords(i, 0u, mul(p4, wv).xyz, float3(0.0, 0.0, 1.0));
     return o;
@@ -694,6 +587,164 @@ void ps_shadow(SOut i) {
     }
 }
 )";
+
+void add(std::string &s, const char *f, ...) {
+    char b[512];
+    va_list a;
+    va_start(a, f);
+    vsnprintf(b, sizeof b, f, a);
+    va_end(a);
+    s += b;
+}
+
+} // namespace
+
+std::string ffp_hlsl(const Inputs *in, bool flat) {
+    bool generic = in == nullptr;
+    Inputs all = {};
+    const Inputs &l = generic ? all : *in;
+    const char *fl = flat ? "nointerpolation " : "";
+    std::string s;
+    s += "struct In {\n";
+    if (generic) {
+        // Every input; Vulkan's pipeline gives those a format hasn't zeros.
+        s += "    [[vk::location(0)]] float4 p : POSITION;\n    [[vk::location(1)]] float3 n : NORMAL;\n"
+             "    [[vk::location(2)]] float4 d : COLOR0;\n    [[vk::location(3)]] float4 s : COLOR1;\n";
+        for (unsigned k = 0; k < 8; k++) {
+            add(s, "    [[vk::location(%u)]] float4 t%u : TEXCOORD%u;\n", 4 + k, k, k);
+        }
+    } else {
+        s += l.rhw ? "    float4 p : POSITION;\n" : "    float3 p : POSITION;\n";
+        if (l.normal && !l.rhw) {
+            s += "    float3 n : NORMAL;\n";
+        }
+        if (l.diffuse) {
+            s += "    float4 d : COLOR0;\n";
+        }
+        if (l.specular) {
+            s += "    float4 s : COLOR1;\n";
+        }
+        static const char *const types[5] = {"", "float", "float2", "float3", "float4"};
+        for (unsigned k = 0; k < l.sets; k++) {
+            add(s, "    %s t%u : TEXCOORD%u;\n", types[l.tex_n[k]], k, k);
+        }
+    }
+    s += "};\n";
+    add(s,
+        "struct Out {\n    float4 pos : SV_Position;\n    %sfloat4 d : COLOR0;\n    %sfloat4 s : COLOR1;\n"
+        "    float4 c0 : TEXCOORD0;\n    float4 c1 : TEXCOORD1;\n    float4 c2 : TEXCOORD2;\n    float4 c3 : TEXCOORD3;\n"
+        "    float fog : TEXCOORD4;\n    float3 wpos : TEXCOORD5;\n    %sfloat4 dn : COLOR2;\n    %sfloat4 sn : COLOR3;\n};\n",
+        fl, fl, fl, fl);
+    s += COMMON;
+    // A texture set by its number, as 4 components.
+    s += "float4 tset(In i, uint k) {\n";
+    if (generic) {
+        s += "    if (k >= ((vf.x >> 8u) & 15u)) return float4(0.0, 0.0, 1.0, 0.0);\n"
+             "    float4 v = i.t0;\n";
+        for (unsigned k = 1; k < 8; k++) {
+            add(s, "    if (k == %uu) v = i.t%u;\n", k, k);
+        }
+        s += "    return expand4(v, (vf.y >> (4u * k)) & 15u);\n}\n";
+    } else {
+        for (unsigned k = 0; k < l.sets; k++) {
+            unsigned n = l.tex_n[k];
+            const char *v = n == 1 ? "float4(i.t%u, 0.0, 0.0, 0.0)" : n == 2 ? "float4(i.t%u, 0.0, 0.0)" : n == 3 ? "float4(i.t%u, 0.0)" : "i.t%u";
+            char e[64];
+            snprintf(e, sizeof e, v, k);
+            add(s, "    if (k == %uu) return expand4(%s, %uu);\n", k, e, n);
+        }
+        s += "    return float4(0.0, 0.0, 1.0, 0.0);\n}\n";
+    }
+    s += R"(float4 coords(In i, uint st, float3 pe, float3 n) {
+    uint4 b = sb[st];
+    float4 c;
+    uint mode = b.z >> 16u;
+    if (mode == 1u) c = float4(n, 1.0);
+    else if (mode == 2u) c = float4(pe, 1.0);
+    else if (mode == 3u) { float3 e = normalize(pe); c = float4(e - 2.0 * dot(n, e) * n, 1.0); }
+    else c = tset(i, b.z & 0xffffu);
+    uint cnt = (b.w >> 8u) & 255u;
+    if (cnt != 0u) {
+        c = mul(c, tex[st]);
+        if ((b.w & 0x10000u) != 0u) {
+            float q = cnt == 1u ? c.x : cnt == 2u ? c.y : cnt == 3u ? c.z : c.w;
+            if (q != 0.0) c = float4(c.xy / q, c.zw);
+        }
+    }
+    return c;
+}
+Out vs(In i) {
+    Out o;
+    float3 pe;
+    float3 n;
+    float4 dn;
+    float4 sn;
+)";
+    if (generic) {
+        s += "    float4 dif = (vf.x & 4u) != 0u ? i.d.zyxw : float4(1.0, 1.0, 1.0, 1.0);\n"
+             "    float4 spe = (vf.x & 8u) != 0u ? i.s.zyxw : float4(0.0, 0.0, 0.0, 0.0);\n"
+             "    if ((vf.x & 1u) != 0u) {\n";
+    } else {
+        add(s, "    float4 dif = %s;\n", l.diffuse ? "i.d.zyxw" : "float4(1.0, 1.0, 1.0, 1.0)");
+        add(s, "    float4 spe = %s;\n", l.specular ? "i.s.zyxw" : "float4(0.0, 0.0, 0.0, 0.0)");
+    }
+    if (generic || l.rhw) {
+        s += R"(    float wq = i.p.w == 0.0 ? 1.0 : 1.0 / i.p.w;
+    float x = (i.p.x + 0.5 - viewport.x) / viewport.z * 2.0 - 1.0;
+    float y = 1.0 - (i.p.y + 0.5 - viewport.y) / viewport.w * 2.0;
+    o.pos = float4(x * wq, y * wq, i.p.z * wq, wq);
+    pe = float3(0.0, 0.0, i.p.z);
+    n = float3(0.0, 0.0, 0.0);
+    o.wpos = float3(0.0, 0.0, 0.0);
+    dn = dif;
+    sn = spe;
+)";
+    }
+    if (generic) {
+        s += "    } else {\n";
+    }
+    if (generic || !l.rhw) {
+        s += R"(    float4 p4 = float4(i.p.xyz, 1.0);
+    float4 c = mul(p4, wvp);
+    c.x += c.w / viewport.z;
+    c.y -= c.w / viewport.w;
+    o.pos = c;
+    pe = mul(p4, wv).xyz;
+    o.wpos = mul(p4, world).xyz;
+)";
+        const char *normal = "    n = mul(float4(i.n, 0.0), wv).xyz;\n"
+                             "    if ((flags.x & 8u) != 0u && dot(n, n) > 0.0) n = normalize(n);\n";
+        if (generic) {
+            s += "    n = float3(0.0, 0.0, 0.0);\n    if ((vf.x & 2u) != 0u) {\n";
+            s += normal;
+            s += "    }\n";
+        } else if (l.normal) {
+            s += normal;
+        } else {
+            s += "    n = float3(0.0, 0.0, 0.0);\n";
+        }
+        s += "    dn = dif;\n    sn = spe;\n";
+        s += LIGHTING;
+    }
+    if (generic) {
+        s += "    }\n";
+    }
+    s += R"(    o.d = dif;
+    o.s = spe;
+    o.c0 = coords(i, 0u, pe, n);
+    o.c1 = coords(i, 1u, pe, n);
+    o.c2 = coords(i, 2u, pe, n);
+    o.c3 = coords(i, 3u, pe, n);
+    o.dn = dn;
+    o.sn = sn;
+    o.fog = (flags.z & 256u) != 0u ? length(pe) : pe.z;
+    return o;
+}
+)";
+    if (generic || !l.rhw) {
+        // The shadow pass: the vertex where the sun sees it, the first
+        // stage's coordinates for its alpha.
+        s += SHADOW_PASS;
     }
     return s;
 }

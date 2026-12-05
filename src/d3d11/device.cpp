@@ -1,7 +1,7 @@
 // IDirect3DDevice8: its state kept as Direct3D 8 has it (transforms, render
 // and texture stage states, lights, material, the stream and indices),
 // read by each draw (gpu.cpp). As wc3-run's src/win/d3d8/device.rs.
-#include "d3d8.h"
+#include "frame.h"
 #include "../hook/patch.h"
 
 #include <cstring>
@@ -155,11 +155,13 @@ Device::~Device() {
     if (depth) {
         depth->Release();
     }
-    gpu_destroy(gpu);
+    if (gpu) {
+        gpu->destroy();
+    }
     d3d->Release();
 }
 
-bool Device::start(ID3D11Device *d, ID3D11DeviceContext *c) {
+void Device::cover() {
     // Full screen asked: a window without borders over its monitor (the
     // display's mode kept, the picture stretched over it).
     if (!params.Windowed) {
@@ -170,7 +172,17 @@ bool Device::start(ID3D11Device *d, ID3D11DeviceContext *c) {
         SetWindowPos(window, HWND_TOP, mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right - mi.rcMonitor.left,
                      mi.rcMonitor.bottom - mi.rcMonitor.top, SWP_FRAMECHANGED | SWP_SHOWWINDOW);
     }
-    gpu = gpu_create(this, d, c);
+}
+
+bool Device::start(ID3D11Device *d, ID3D11DeviceContext *c) {
+    cover();
+    gpu = d3d11_backend(this, d, c);
+    return gpu != nullptr;
+}
+
+bool Device::start_vulkan() {
+    cover();
+    gpu = vulkan_backend(this);
     return gpu != nullptr;
 }
 
