@@ -36,6 +36,7 @@ IDirect3D8 *WINAPI create8(UINT sdk) {
     }
     d11::set_shadows(false, 0);
     d11::set_reflections(false);
+    d11::set_ao(false, false, 0);
     log("render: the game's own Direct3D 8");
     return system_create8 ? system_create8(sdk) : nullptr;
 }
@@ -208,10 +209,13 @@ void renderer(HMODULE game) {
         log("render: Game.dll's GetProcAddress not found");
         return;
     }
-    // Reflections: over the draws of the water's stage.
-    if (c.reflections && stages(game)) {
-        d11::set_reflections(true);
-        log("render: reflections on the water");
+    // Reflections (over the draws of the water's stage), ambient occlusion
+    // and contact shadows (the opaque stages'): the stages known.
+    bool contact = c.contact_shadows && c.shadows;
+    if ((c.reflections || c.ssao || contact) && stages(game)) {
+        d11::set_reflections(c.reflections);
+        d11::set_ao(c.ssao, contact, c.contact_shadow_length);
+        log("render: reflections %d, ambient occlusion %d, contact shadows %d", c.reflections ? 1 : 0, c.ssao ? 1 : 0, contact ? 1 : 0);
     }
     d11::set_shadows(c.shadows, c.shadow_strength);
     if (!c.shadows) {

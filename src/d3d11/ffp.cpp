@@ -65,6 +65,10 @@ cbuffer S : register(b2) {
 };
 Texture2D<float> smap : register(t4);
 SamplerComparisonState scmp : register(s4);
+// The ambient occlusion (red) and the contact shadows (green), of half the
+// picture (gpu.cpp's AO): read where the pixel is in the world's viewport.
+Texture2D aot : register(t8);
+SamplerState aos : register(s8);
 
 // How much of the sun reaches a point (1 all): the shadow map compared at
 // 9 places around it, each filtered (a soft edge).
@@ -163,6 +167,20 @@ float4 ffp(Out i) {
         float f = sunlit(i.wpos);
         dd = lerp(i.dn, i.d, f);
         ss = float4(lerp(i.sn.rgb, i.s.rgb, f), i.s.a);
+    }
+    if ((ex.x & 8u) != 0u && son.y != 0u) {
+        float4 o = aot.SampleLevel(aos, (i.pos.xy - viewport.xy) / viewport.zw, 0.0);
+        if ((son.y & 2u) != 0u && (ex.x & 1u) != 0u) {
+            // The sun's light (what the shadow map left) as much as a short
+            // way towards it is open, by the shadows' strength.
+            float c = 1.0 - (1.0 - o.g) * sparams.z;
+            dd = float4(i.dn.rgb + (dd.rgb - i.dn.rgb) * c, dd.a);
+            ss = float4(i.sn.rgb + (ss.rgb - i.sn.rgb) * c, ss.a);
+        }
+        if ((son.y & 1u) != 0u) {
+            // The sky's light (all but the sun's) as much as gets here.
+            dd = float4(max(dd.rgb - i.dn.rgb * (1.0 - o.r), 0.0), dd.a);
+        }
     }
     float4 cur = dd;
     float4 tmp = float4(0.0, 0.0, 0.0, 0.0);
@@ -305,6 +323,180 @@ float4 ps_water(Out i) : SV_Target {
     return float4(((1.0 - k) * base.rgb * base.a + k * hit.rgb) / max(a, 1e-4), a);
 }
 )";
+
+} // namespace
+
+// The ambient occlusion and the contact shadows (wc3-run's AO_WGSL), from
+// the camera's depth (half the picture). The occlusion: around each place
+// (its normal from its neighbours), 12 places of the depth within a reach
+// (a spiral turned by a noise each texel): how much of the half space over
+// it they close (each that's above its surface and near, by its angle), at
+// half the depth's size (fs_ao); then blurred 3x3 up to its size, weighted
+// by the distance from the camera (edges kept), with the contact shadows
+// (fs_blur).
+const char *const AO_HLSL = R"(
+cbuffer A : register(b0) {
+    row_major float4x4 inv;
+    row_major float4x4 cam;
+    float4 p;
+    float4 sun;
+    float4 pad;
+};
+Texture2D<float> dep : register(t0);
+Texture2D src : register(t1);
+
+float4 vs(uint i : SV_VertexID) : SV_Position {
+    float x = float((i << 1u) & 2u);
+    float y = float(i & 2u);
+    return float4(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);
+}
+
+int2 size() {
+    uint w, h;
+    dep.GetDimensions(w, h);
+    return int2(w, h);
+}
+
+// The world's position at a texel; .w 0: nothing there (the sky).
+float4 world_at(int2 t) {
+    int2 s = size();
+    int2 q = clamp(t, int2(0, 0), s - 1);
+    float z = dep.Load(int3(q, 0));
+    if (z >= 1.0) return float4(0.0, 0.0, 0.0, 0.0);
+    float2 uv = (float2(q) + 0.5) / float2(s);
+    float4 h = mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0), inv);
+    return float4(h.xyz / h.w, 1.0);
+}
+
+// The camera's place: what the projection takes to (0, 0, _43, 0).
+float3 eye() {
+    float4 h = mul(float4(0.0, 0.0, 1.0, 0.0), inv);
+    return h.xyz / h.w;
+}
+
+float2 ndc(float3 q) {
+    float4 c = mul(float4(q, 1.0), cam);
+    return c.xy / c.w;
+}
+
+// How far from the camera (in proportion) the depth at a texel is (1 / the
+// clip's w); 0: nothing there.
+float far_at(int2 t) {
+    int2 s = size();
+    int2 q = clamp(t, int2(0, 0), s - 1);
+    float z = dep.Load(int3(q, 0));
+    if (z >= 1.0) return 0.0;
+    float2 uv = (float2(q) + 0.5) / float2(s);
+    return 1.0 / mul(float4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0), inv).w;
+}
+
+// A place's normal from its nearer neighbours (towards the camera).
+float3 normal_at(int2 t, float3 q) {
+    float4 l = world_at(t - int2(1, 0));
+    float4 r = world_at(t + int2(1, 0));
+    float4 d = world_at(t - int2(0, 1));
+    float4 u = world_at(t + int2(0, 1));
+    bool use_l = l.w != 0.0 && (r.w == 0.0 || distance(l.xyz, q) < distance(r.xyz, q));
+    bool use_d = d.w != 0.0 && (u.w == 0.0 || distance(d.xyz, q) < distance(u.xyz, q));
+    float3 dx = use_l ? q - l.xyz : r.xyz - q;
+    float3 dy = use_d ? q - d.xyz : u.xyz - q;
+    float3 n = normalize(cross(dx, dy));
+    if (dot(n, eye() - q) < 0.0) n = -n;
+    return n;
+}
+
+float noise_at(float2 fp) {
+    return frac(52.9829189 * frac(dot(fp, float2(0.06711056, 0.00583715))));
+}
+
+float4 fs_ao(float4 fp : SV_Position) : SV_Target {
+    if (p.y == 0.0) return float4(1.0, 1.0, 1.0, 1.0);
+    int2 t = int2(fp.xy) * 2;
+    float4 q = world_at(t);
+    if (q.w == 0.0) return float4(1.0, 1.0, 1.0, 1.0);
+    float3 n = normal_at(t, q.xyz);
+    float radius = p.x;
+    // The reach on the picture, in texels.
+    float2 c = ndc(q.xyz);
+    float2 half_size = float2(size()) * 0.5;
+    float rx = length((ndc(q.xyz + float3(radius, 0.0, 0.0)) - c) * half_size);
+    float ry = length((ndc(q.xyz + float3(0.0, radius, 0.0)) - c) * half_size);
+    float rpx = clamp(max(rx, ry), 2.0, 64.0);
+    float noise = noise_at(fp.xy);
+    float occ = 0.0;
+    [loop] for (int k = 0; k < 12; k++) {
+        float f = (float(k) + noise) / 12.0;
+        float ang = float(k) * 2.39996 + noise * 6.2832;
+        float2 o = float2(cos(ang), sin(ang)) * rpx * sqrt(f);
+        float4 w = world_at(t + int2(round(o)));
+        if (w.w == 0.0) continue;
+        float3 v = w.xyz - q.xyz;
+        float len = length(v);
+        occ += max(dot(v / max(len, 1e-3), n) - 0.15, 0.0) * (1.0 - smoothstep(radius * 0.5, radius, len));
+    }
+    return float4(saturate(1.0 - p.y * occ / 12.0 * 1.7), 0.0, 0.0, 1.0);
+}
+
+// How much of the sun gets to a place past what's near it: from it (lifted
+// off its surface) towards the sun, 8 steps begun at a noise, the first
+// point behind what's drawn there (closer to the camera by more than two
+// of the depth's texels, by less than a thing's thickness) shades it, less
+// the further. Faces turned from the sun are the sun's own business.
+float contact(int2 t, float2 fp) {
+    float len = sun.w;
+    if (len == 0.0) return 1.0;
+    float4 q = world_at(t);
+    if (q.w == 0.0) return 1.0;
+    float3 n = normal_at(t, q.xyz);
+    if (dot(n, sun.xyz) <= 0.05) return 1.0;
+    float noise = noise_at(fp);
+    float2 s = float2(size());
+    float3 start = q.xyz + n * 3.0;
+    // The clip's coordinates are linear along the ray: its ends projected.
+    float4 c0 = mul(float4(start, 1.0), cam);
+    float4 c1 = mul(float4(start + sun.xyz * len, 1.0), cam);
+    [loop] for (int k = 0; k < 8; k++) {
+        float f = (float(k) + noise) / 8.0;
+        float4 c = lerp(c0, c1, f);
+        float2 nd = c.xy / c.w;
+        float2 uv = float2(nd.x * 0.5 + 0.5, 0.5 - nd.y * 0.5);
+        if (any(uv < 0.0) || any(uv > 1.0)) break;
+        float d = far_at(int2(uv * s));
+        if (d == 0.0) continue;
+        float behind = c.w - d;
+        float bias = c.w * 2.5 / s.y;
+        if (behind > bias && behind < 32.0) return f * f;
+    }
+    return 1.0;
+}
+
+float4 fs_blur(float4 fp : SV_Position) : SV_Target {
+    int2 t = int2(fp.xy);
+    float d0 = far_at(t);
+    if (d0 == 0.0) return float4(1.0, 1.0, 1.0, 1.0);
+    float cs = contact(t, fp.xy);
+    uint sw, sh;
+    src.GetDimensions(sw, sh);
+    int2 s = int2(sw, sh);
+    int2 c = t / 2;
+    float sum = 0.0;
+    float wsum = 0.0;
+    [unroll] for (int y = -1; y <= 1; y++) {
+        [unroll] for (int x = -1; x <= 1; x++) {
+            int2 q = clamp(c + int2(x, y), int2(0, 0), s - 1);
+            float d = far_at(q * 2);
+            if (d == 0.0) continue;
+            float wt = 1.0 / (1.0 + abs(d - d0) / (abs(d0) * 0.02));
+            sum += src.Load(int3(q, 0)).r * wt;
+            wsum += wt;
+        }
+    }
+    if (wsum == 0.0) return float4(1.0, cs, 0.0, 1.0);
+    return float4(sum / wsum, cs, 0.0, 1.0);
+}
+)";
+
+namespace {
 
 void add(std::string &s, const char *f, ...) {
     char b[512];

@@ -59,16 +59,31 @@ const Config &config() {
     } else if (rf == L"1") {
         c.reflections = true;
     }
-    std::wstring st = text(ini, L"shadow_strength");
-    if (!st.empty()) {
-        wchar_t *end = nullptr;
-        double v = std::wcstod(st.c_str(), &end);
-        if (end && *end == 0 && v >= 0 && v <= 1) {
-            c.shadow_strength = static_cast<float>(v);
+    auto flag = [&](const wchar_t *key, bool &out) {
+        std::wstring v = text(ini, key);
+        if (v == L"0") {
+            out = false;
+        } else if (v == L"1") {
+            out = true;
         }
-    }
-    log("config: renderer=%s shadows=%d shadow_strength=%.2f reflections=%d", name(c.renderer), c.shadows ? 1 : 0, c.shadow_strength,
-        c.reflections ? 1 : 0);
+    };
+    auto number = [&](const wchar_t *key, double lo, double hi, float &out) {
+        std::wstring v = text(ini, key);
+        if (!v.empty()) {
+            wchar_t *end = nullptr;
+            double x = std::wcstod(v.c_str(), &end);
+            if (end && *end == 0 && x >= lo && x <= hi) {
+                out = static_cast<float>(x);
+            }
+        }
+    };
+    number(L"shadow_strength", 0, 1, c.shadow_strength);
+    flag(L"ssao", c.ssao);
+    flag(L"contact_shadows", c.contact_shadows);
+    number(L"contact_shadow_length", 8, 64, c.contact_shadow_length);
+    log("config: renderer=%s shadows=%d shadow_strength=%.2f reflections=%d ssao=%d contact_shadows=%d contact_shadow_length=%.0f",
+        name(c.renderer), c.shadows ? 1 : 0, c.shadow_strength, c.reflections ? 1 : 0, c.ssao ? 1 : 0, c.contact_shadows ? 1 : 0,
+        c.contact_shadow_length);
     return c;
 }
 

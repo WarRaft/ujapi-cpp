@@ -24,6 +24,13 @@ struct Config {
     float shadow_strength = 0.5f;
     // reflections=1|0 (1): reflections on the game's water (d3d11).
     bool reflections = true;
+    // ssao=1|0 (1): ambient occlusion (d3d11).
+    bool ssao = true;
+    // contact_shadows=1|0 (1): contact shadows (with our shadows), and how
+    // far towards the sun they look, contact_shadow_length= 8 to 64 world
+    // units (32).
+    bool contact_shadows = true;
+    float contact_shadow_length = 32.0f;
 };
 
 const Config &config();

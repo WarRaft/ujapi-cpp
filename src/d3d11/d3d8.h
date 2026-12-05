@@ -345,6 +345,12 @@ ID3D11ShaderResourceView *gpu_texture(Gpu *g, Texture *t);
 void set_shadows(bool on, float strength);
 // Reflections on the game's water (its stage known: src/hook/stages.cpp).
 void set_reflections(bool on);
+// Ambient occlusion and contact shadows (with our shadows; how far towards
+// the sun they look, world units, 8 to 64): the world's opaque stages'
+// (src/hook/stages.cpp).
+void set_ao(bool ssao, bool contact, float contact_length);
+// The ambient occlusion's shaders (ffp.cpp): vs, fs_ao, fs_blur.
+extern const char *const AO_HLSL;
 bool shadows();
 // Which way our shadows fall (the last frame's sun, its light's way in the
 // world); false: we draw none.

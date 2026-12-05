@@ -28,6 +28,11 @@
 //   draws of the game's water stage (src/hook/stages.cpp) mirror what's
 //   around (ffp.cpp's ps_water): the casters' depth from the camera (half
 //   size) drawn before the picture, the last picture with water kept.
+// - Ambient occlusion and contact shadows (wc3-run's; ujapi.ini's ssao=0,
+//   contact_shadows=0: none): from the same depth, before the picture
+//   (ffp.cpp's AO_HLSL), read by the draws of the world's opaque stages:
+//   the sky's light taken where things close a place in, the sun's where a
+//   short way towards it is closed.
 #include "d3d8.h"
 #include "../hook/patch.h"
 #include "../hook/stages.h"
@@ -94,6 +99,7 @@ struct Cmd {
     bool indexed;
     bool caster;
     bool water;
+    bool ao;
     Shader *sh;
     ID3D11BlendState *bs;
     ID3D11DepthStencilState *ds;
@@ -130,6 +136,21 @@ struct World {
 bool shadows_on = false;
 float strength = 0.5f;
 bool reflections_on = false;
+bool ssao_on = false, contact_on = false;
+float contact_length = 32.0f;
+// The ambient occlusion's reach (world units) and strength (wc3-run's).
+const float SSAO_RADIUS = 96.0f, SSAO_STRENGTH = 3.0f;
+
+// The ambient occlusion's constants (AO_HLSL's cbuffer A).
+struct A {
+    float inv[16], cam[16], p[4], sun[4], pad[4];
+};
+
+// The camera's depth (half the picture) made: the water's or the
+// occlusion's.
+bool camera_depth() {
+    return reflections_on || ssao_on || contact_on;
+}
 
 // The ripples on the water (wc3-run's waves_texture): one tile of 512 world
 // units, its slopes (red, green: x, y; 0.5 flat) and height (blue). Sharp
@@ -441,6 +462,15 @@ struct Gpu {
     UINT dhalf_w = 1, dhalf_h = 1;
     ID3D11ShaderResourceView *waves = nullptr;
     ID3D11SamplerState *wsamp = nullptr;
+    // The ambient occlusion (a quarter of the picture) and it blurred with
+    // the contact shadows (half).
+    ID3D11Texture2D *ao = nullptr, *ao_blur = nullptr;
+    ID3D11RenderTargetView *ao_rtv = nullptr, *ao_blur_rtv = nullptr;
+    ID3D11ShaderResourceView *ao_srv = nullptr, *ao_blur_srv = nullptr;
+    UINT ao_w = 1, ao_h = 1, ao_blur_w = 1, ao_blur_h = 1;
+    ID3D11Buffer *ca = nullptr;
+    ID3D11VertexShader *ao_vs = nullptr;
+    ID3D11PixelShader *ao_ps = nullptr, *blur_ps = nullptr;
     // The sun's shadow map.
     ID3D11Texture2D *smap = nullptr;
     ID3D11DepthStencilView *smap_dsv = nullptr;
@@ -516,6 +546,8 @@ struct Gpu {
     // The casters' depth into `dsv` (w by h), as `consts` (cbuffer S) says.
     void depth_pass(ID3D11DepthStencilView *dsv, UINT w, UINT h, ID3D11Buffer *consts);
     bool water_shader(Shader *s);
+    // The occlusion's two passes (the camera's depth drawn).
+    void ao_pass(const A &a);
     void issue(const Cmd &c);
     void clear_rect(const Cmd &c);
     bool shadow_shader(Shader *s);
@@ -547,6 +579,12 @@ bool Gpu::targets(UINT w, UINT h) {
     release(dhalf_srv);
     release(dhalf_dsv);
     release(dhalf);
+    release(ao_srv);
+    release(ao_rtv);
+    release(ao);
+    release(ao_blur_srv);
+    release(ao_blur_rtv);
+    release(ao_blur);
     width = w;
     height = h;
     D3D11_TEXTURE2D_DESC t = {};
@@ -575,8 +613,8 @@ bool Gpu::targets(UINT w, UINT h) {
     t.Height = reflections_on ? h : 1;
     t.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
-    dhalf_w = reflections_on ? std::max(w / 2, 1u) : 1;
-    dhalf_h = reflections_on ? std::max(h / 2, 1u) : 1;
+    dhalf_w = camera_depth() ? std::max(w / 2, 1u) : 1;
+    dhalf_h = camera_depth() ? std::max(h / 2, 1u) : 1;
     D3D11_TEXTURE2D_DESC td = t;
     td.Width = dhalf_w;
     td.Height = dhalf_h;
@@ -596,6 +634,24 @@ bool Gpu::targets(UINT w, UINT h) {
         return false;
     }
     ctx->ClearDepthStencilView(dhalf_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+    // The occlusion's (1 by 1 without it), white: nothing taken.
+    bool aon = ssao_on || contact_on;
+    ao_w = aon ? std::max(w / 4, 1u) : 1, ao_h = aon ? std::max(h / 4, 1u) : 1;
+    ao_blur_w = aon ? std::max(w / 2, 1u) : 1, ao_blur_h = aon ? std::max(h / 2, 1u) : 1;
+    D3D11_TEXTURE2D_DESC ta = t;
+    ta.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+    ta.Width = ao_w, ta.Height = ao_h, ta.Format = DXGI_FORMAT_R8_UNORM;
+    D3D11_TEXTURE2D_DESC tb = ta;
+    tb.Width = ao_blur_w, tb.Height = ao_blur_h, tb.Format = DXGI_FORMAT_R8G8_UNORM;
+    if (FAILED(dev->CreateTexture2D(&ta, nullptr, &ao)) || FAILED(dev->CreateRenderTargetView(ao, nullptr, &ao_rtv)) ||
+        FAILED(dev->CreateShaderResourceView(ao, nullptr, &ao_srv)) || FAILED(dev->CreateTexture2D(&tb, nullptr, &ao_blur)) ||
+        FAILED(dev->CreateRenderTargetView(ao_blur, nullptr, &ao_blur_rtv)) || FAILED(dev->CreateShaderResourceView(ao_blur, nullptr, &ao_blur_srv))) {
+        log("d3d11: the ambient occlusion's textures not made");
+        return false;
+    }
+    const float white[4] = {1, 1, 1, 1};
+    ctx->ClearRenderTargetView(ao_rtv, white);
+    ctx->ClearRenderTargetView(ao_blur_rtv, white);
     float black[4] = {0, 0, 0, 1};
     ctx->ClearRenderTargetView(back_rtv, black);
     ctx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
@@ -899,10 +955,10 @@ void Gpu::bind_common() {
     ctx->OMSetRenderTargets(1, &back_rtv, dsv);
     D3D11_RECT r = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     ctx->RSSetScissorRects(1, &r);
-    ID3D11ShaderResourceView *srv[4] = {smap_srv, scene_srv, dhalf_srv, waves};
-    ctx->PSSetShaderResources(4, 4, srv);
-    ID3D11SamplerState *smp[4] = {scmp, linear, linear, wsamp};
-    ctx->PSSetSamplers(4, 4, smp);
+    ID3D11ShaderResourceView *srv[5] = {smap_srv, scene_srv, dhalf_srv, waves, ao_blur_srv};
+    ctx->PSSetShaderResources(4, 5, srv);
+    ID3D11SamplerState *smp[5] = {scmp, linear, linear, wsamp, linear};
+    ctx->PSSetSamplers(4, 5, smp);
 }
 
 Gpu *gpu_create(Device *d, ID3D11Device *dev, ID3D11DeviceContext *ctx) {
@@ -940,7 +996,18 @@ Gpu *gpu_create(Device *d, ID3D11Device *dev, ID3D11DeviceContext *ctx) {
     bool ok = buffer(VRING, D3D11_BIND_VERTEX_BUFFER, g->vring) && buffer(IRING, D3D11_BIND_INDEX_BUFFER, g->iring) &&
               buffer(sizeof(U), D3D11_BIND_CONSTANT_BUFFER, g->cu) && buffer(sizeof(LightC) * 8, D3D11_BIND_CONSTANT_BUFFER, g->cl) &&
               buffer(32, D3D11_BIND_CONSTANT_BUFFER, g->cc) && buffer(sizeof(S), D3D11_BIND_CONSTANT_BUFFER, g->cs) &&
-              buffer(sizeof(S), D3D11_BIND_CONSTANT_BUFFER, g->cs_camera);
+              buffer(sizeof(S), D3D11_BIND_CONSTANT_BUFFER, g->cs_camera) && buffer(sizeof(A), D3D11_BIND_CONSTANT_BUFFER, g->ca);
+    {
+        ID3DBlob *v = compile(AO_HLSL, "vs", "vs_4_0"), *a = compile(AO_HLSL, "fs_ao", "ps_4_0"), *b = compile(AO_HLSL, "fs_blur", "ps_4_0");
+        ok = ok && v && a && b && SUCCEEDED(dev->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &g->ao_vs)) &&
+             SUCCEEDED(dev->CreatePixelShader(a->GetBufferPointer(), a->GetBufferSize(), nullptr, &g->ao_ps)) &&
+             SUCCEEDED(dev->CreatePixelShader(b->GetBufferPointer(), b->GetBufferSize(), nullptr, &g->blur_ps));
+        for (ID3DBlob *x : {v, a, b}) {
+            if (x) {
+                x->Release();
+            }
+        }
+    }
     // The waves (their mipmaps), repeated.
     {
         std::vector<std::vector<uint8_t>> lv = waves_levels();
@@ -1100,6 +1167,16 @@ void gpu_destroy(Gpu *g) {
     release(g->dhalf);
     release(g->waves);
     release(g->wsamp);
+    release(g->ao_srv);
+    release(g->ao_rtv);
+    release(g->ao);
+    release(g->ao_blur_srv);
+    release(g->ao_blur_rtv);
+    release(g->ao_blur);
+    release(g->ca);
+    release(g->ao_vs);
+    release(g->ao_ps);
+    release(g->blur_ps);
     release(g->smap_srv);
     release(g->smap_dsv);
     release(g->smap);
@@ -1179,6 +1256,12 @@ ID3D11ShaderResourceView *gpu_texture(Gpu *g, Texture *t) {
 
 void set_reflections(bool on) {
     reflections_on = on;
+}
+
+void set_ao(bool ssao, bool contact, float length) {
+    ssao_on = ssao;
+    contact_on = contact;
+    contact_length = length < 8 ? 8 : length > 64 ? 64 : length;
 }
 
 void set_shadows(bool on, float s) {
@@ -1563,7 +1646,11 @@ void Device::draw(D3DPRIMITIVETYPE type, UINT count, const Source &src) {
     // ex: receives the sun's shadow (1), blended (2), the water's
     // reflections (4); the time in ms (its ripples); the projection's _33
     // and _43 (the depth buffer's values to distances).
-    u.ex[0] = (in_world && lit ? 1u : 0u) | (rs[D3DRS_ALPHABLENDENABLE] ? 2u : 0u) | (water ? 4u : 0u);
+    // Ambient occlusion on the world's opaque things: the ground, doodads,
+    // units, destructibles, buildings.
+    uint32_t st = (ssao_on || contact_on) && in_world && lit && zwrite ? stage() : STAGE_NONE;
+    bool ao = st == STAGE_GROUND || st == STAGE_DOODADS || st == STAGE_UNITS || st == STAGE_DESTRUCTIBLES || st == STAGE_BUILDINGS;
+    u.ex[0] = (in_world && lit ? 1u : 0u) | (rs[D3DRS_ALPHABLENDENABLE] ? 2u : 0u) | (water ? 4u : 0u) | (ao ? 8u : 0u);
     if (water) {
         static DWORD start = GetTickCount();
         u.ex[1] = GetTickCount() - start;
@@ -1617,9 +1704,10 @@ void Device::draw(D3DPRIMITIVETYPE type, UINT count, const Source &src) {
     }
     c.ln = ln;
     c.water = water;
+    c.ao = ao;
     // Casters (the shadows' and the reflections' depth): what the world's
     // lit draws write depth with.
-    c.caster = (shadows_on || reflections_on) && in_world && lit && zwrite && !fog &&
+    c.caster = (shadows_on || camera_depth()) && in_world && lit && zwrite && !fog &&
                (topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     g->cmds.push_back(c);
 }
@@ -1845,15 +1933,61 @@ void Gpu::depth_pass(ID3D11DepthStencilView *target, UINT w, UINT h, ID3D11Buffe
     forget();
 }
 
+void Gpu::ao_pass(const A &a) {
+    ID3D11DeviceContext *c = ctx;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(c->Map(ca, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        std::memcpy(m.pData, &a, sizeof a);
+        c->Unmap(ca, 0);
+    }
+    ID3D11ShaderResourceView *none[5] = {};
+    c->PSSetShaderResources(4, 5, none);
+    c->VSSetShader(ao_vs, nullptr, 0);
+    c->IASetInputLayout(nullptr);
+    c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    c->PSSetConstantBuffers(0, 1, &ca);
+    float k[4] = {0, 0, 0, 0};
+    c->OMSetBlendState(blend(2 << 1 | 1 << 5 | 1 << 9 | 15u << 12), k, 0xFFFFFFFF);
+    c->OMSetDepthStencilState(depth_state(0), 0);
+    c->RSSetState(raster(1));
+    struct {
+        ID3D11RenderTargetView *rtv;
+        UINT w, h;
+        ID3D11PixelShader *ps;
+        ID3D11ShaderResourceView *src;
+    } passes[2] = {{ao_rtv, ao_w, ao_h, ao_ps, nullptr}, {ao_blur_rtv, ao_blur_w, ao_blur_h, blur_ps, ao_srv}};
+    for (auto &p : passes) {
+        ID3D11ShaderResourceView *nothing[2] = {};
+        c->PSSetShaderResources(0, 2, nothing);
+        c->OMSetRenderTargets(1, &p.rtv, nullptr);
+        D3D11_VIEWPORT vp = {0, 0, static_cast<float>(p.w), static_cast<float>(p.h), 0, 1};
+        c->RSSetViewports(1, &vp);
+        D3D11_RECT r = {0, 0, static_cast<LONG>(p.w), static_cast<LONG>(p.h)};
+        c->RSSetScissorRects(1, &r);
+        c->PSSetShader(p.ps, nullptr, 0);
+        ID3D11ShaderResourceView *in[2] = {dhalf_srv, p.src};
+        c->PSSetShaderResources(0, 2, in);
+        c->Draw(3, 0);
+    }
+    ID3D11ShaderResourceView *nothing[2] = {};
+    c->PSSetShaderResources(0, 2, nothing);
+    forget();
+}
+
 void Gpu::submit() {
     if (!cmds.empty()) {
-        bool casters = false, water = false;
+        bool casters = false, water = false, aod = false;
         for (const Cmd &c : cmds) {
             casters |= c.caster;
             water |= c.water;
+            aod |= c.ao;
         }
-        // The water's reflections: the casters' depth from the camera.
-        if (water && world.camera_set) {
+        // The occlusion made this batch (its world's camera known).
+        double inv[16];
+        bool ao_frame = aod && world.camera_set && invert(world.camera, inv);
+        // The water's reflections, the occlusion: the casters' depth from
+        // the camera.
+        if ((water || ao_frame) && world.camera_set) {
             S cam = {};
             std::memcpy(cam.light, world.camera, sizeof cam.light);
             D3D11_MAPPED_SUBRESOURCE cm;
@@ -1870,6 +2004,29 @@ void Gpu::submit() {
             sc.params[1] = 4.0f / depth;
             sc.params[2] = strength;
             sc.on[0] = 1;
+        }
+        // Contact shadows only with this batch's shadow map.
+        bool contact = contact_on && sc.on[0] && world.sun_set;
+        sc.on[1] = ao_frame ? (ssao_on ? 1u : 0u) | (contact ? 2u : 0u) : 0u;
+        if (sc.on[1]) {
+            A a = {};
+            for (int i = 0; i < 16; i++) {
+                a.inv[i] = static_cast<float>(inv[i]);
+            }
+            std::memcpy(a.cam, world.camera, sizeof a.cam);
+            a.p[0] = SSAO_RADIUS;
+            a.p[1] = ssao_on ? SSAO_STRENGTH : 0.0f;
+            if (contact) {
+                // Towards the sun (the light's way turned), how far.
+                float n = std::sqrt(world.sun[0] * world.sun[0] + world.sun[1] * world.sun[1] + world.sun[2] * world.sun[2]);
+                if (n > 1e-6f) {
+                    for (int i = 0; i < 3; i++) {
+                        a.sun[i] = -world.sun[i] / n;
+                    }
+                    a.sun[3] = contact_length;
+                }
+            }
+            ao_pass(a);
         }
         D3D11_MAPPED_SUBRESOURCE m;
         if (SUCCEEDED(ctx->Map(cs, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {

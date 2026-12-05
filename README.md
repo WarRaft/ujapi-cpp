@@ -7,9 +7,9 @@ into it, and the DLL hooks the game's functions.
 - **Done:** paths in any language (maps and folders with Cyrillic names),
   chat in any language, any character drawn (the game's other fonts, then
   the system's, color emoji too), the game's Direct3D 8 drawn by Direct3D
-  11, the sun's shadows and reflections on the water (wc3-run's).
-- **Planned:** wc3-run's other effects (ambient occlusion, contact
-  shadows); Vulkan as another renderer.
+  11, the sun's shadows, reflections on the water, ambient occlusion and
+  contact shadows (wc3-run's).
+- **Planned:** Vulkan as another renderer.
 
 Only 1.26a (Game.dll 1.26.0.6401): the launcher refuses any other
 version, and the DLL checks the game's bytes before patching them.
@@ -40,6 +40,12 @@ shadows=1
 shadow_strength=0.5
 ; With d3d11: reflections on the game's water (1) or none (0).
 reflections=1
+; With d3d11: ambient occlusion (1) or none (0).
+ssao=1
+; With our shadows: contact shadows (1) or none (0), and how far towards
+; the sun they look, 8 to 64 world units.
+contact_shadows=1
+contact_shadow_length=32
 ```
 
 Both files are 32-bit, like the game. The MinGW build links its runtime
@@ -75,7 +81,9 @@ Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
 | The game's own unit shadows off; models culled with their shadows | `src/hook/render.cpp` |
 | Reflections on the water: the depth from the camera, the waves | `src/d3d11/gpu.cpp` |
 | … their shader (`ps_water`) | `src/d3d11/ffp.cpp` |
-| Which stage of the world a draw is (the water's) | `src/hook/stages.cpp` |
+| Which stage of the world a draw is (the water's, the opaque ones) | `src/hook/stages.cpp` |
+| Ambient occlusion and contact shadows: their passes | `src/d3d11/gpu.cpp` |
+| … their shaders (`AO_HLSL`) and how the world's draws take them | `src/d3d11/ffp.cpp` |
 | Hooking the IAT, patching code (probes, detours), the log | `src/hook/patch.cpp` |
 | The test in a Windows VM | `tests/windows/` |
 
@@ -317,6 +325,32 @@ wc3-run's, with `renderer=d3d11` and `reflections=1`.
 - The game's camera looks down at 56 degrees: the water mirrors only
   what's tall and near its edge; a low camera (cinematics) shows more.
 
+### Ambient occlusion and contact shadows (`src/d3d11/gpu.cpp`, `ffp.cpp`)
+
+wc3-run's, with `renderer=d3d11`; `ssao=1`, `contact_shadows=1` (that
+one with our shadows).
+
+- **From what:** the camera's depth of the frame's casters (half the
+  picture, the reflections' too), drawn before the picture when a draw of
+  the world's opaque stages (the ground, doodads, units, destructibles,
+  buildings) is in the frame.
+- **Ambient occlusion** (a quarter of the picture): around each place (its
+  normal from its neighbours in the depth), 12 places within 96 world
+  units (a spiral turned by a noise each texel) say how much of the half
+  space over it they close. Blurred up to half the picture, weighted by
+  the distance from the camera (edges kept). It takes the sky's light
+  (all but the sun's) from the opaque stages' draws, by 3 times what's
+  closed.
+- **Contact shadows** (in the blur pass, its second channel): from the
+  place, lifted 3 units off its surface, 8 steps towards the sun
+  (`contact_shadow_length`, 32 units), begun at a noise; the first point
+  behind what's drawn there (by more than two of the depth's texels, less
+  than 32 units) shades it, less the further. It takes the sun's light
+  (what the shadow map left) where the shadow map is too coarse: a unit's
+  feet, grass, the stones' bases; by `shadow_strength`.
+- Both are subtle by day (the game's sky light is weak); the world's draws
+  read both in one sample.
+
 ## Testing
 
 `tests/windows/run.sh [ujapi|plain]` tests in a Windows VM over SSH (host
@@ -342,6 +376,10 @@ Checked (2026-12-05, Windows 11, code page 1252, which has no Cyrillic):
   the start, copied to `Maps\Test`): the shore's rocks, a tree and the
   ship are mirrored in the water, the ripples bend them; with
   `reflections=0` the water is the game's.
+- `ujapi` with ambient occlusion and contact shadows (the AO texture drawn
+  as the world's colour, to see it): the trees, the gold mine, the town
+  hall's walls occluded, the open ground not; contact shadows at the
+  footmen's feet and the trees' bases.
 - `ujapi` with shadows: units, the gold mine, trees and buildings cast
   the sun's shadows; the units' round shadows and the game's own tree
   shadows are gone; the registry's `unitshadows` is still 1.
