@@ -7,9 +7,8 @@ into it, and the DLL hooks the game's functions.
 - **Done:** paths in any language (maps and folders with Cyrillic names),
   chat in any language, any character drawn (the game's other fonts, then
   the system's, color emoji too), the game's Direct3D 8 drawn by Direct3D
-  11, the sun's shadows, reflections on the water, ambient occlusion and
-  contact shadows (wc3-run's).
-- **Planned:** Vulkan as another renderer.
+  11 or Vulkan, the sun's shadows, reflections on the water, ambient
+  occlusion and contact shadows (wc3-run's).
 
 Only 1.26a (Game.dll 1.26.0.6401): the launcher refuses any other
 version, and the DLL checks the game's bytes before patching them.
@@ -31,16 +30,16 @@ missing or not understood is its default):
 ```ini
 [graphics]
 ; native: the game's own Direct3D 8; d3d11: ours on Direct3D 11 (where
-; there's none of feature level 10.0 or later, the game's own);
-; vulkan: not made yet (the game's own).
+; there's none of feature level 10.0 or later, the game's own); vulkan:
+; ours on Vulkan 1.1 or later (where there's none, as d3d11).
 renderer=d3d11
-; With d3d11: the sun's shadows of our own (1), or the game's (0).
+; With d3d11 or vulkan: the sun's shadows of our own (1), or the game's (0).
 shadows=1
 ; How much of the sun a shadow takes, 0 to 1.
 shadow_strength=0.5
-; With d3d11: reflections on the game's water (1) or none (0).
+; With d3d11 or vulkan: reflections on the game's water (1) or none (0).
 reflections=1
-; With d3d11: ambient occlusion (1) or none (0).
+; With d3d11 or vulkan: ambient occlusion (1) or none (0).
 ssao=1
 ; With our shadows: contact shadows (1) or none (0), and how far towards
 ; the sun they look, 8 to 64 world units.
@@ -58,6 +57,12 @@ Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
   on macOS, `brew install mingw-w64`). Output: `build/ujapi.exe` and
   `build/ujapi.dll`.
 - Windows: `cmake -B build -A Win32 && cmake --build build --config Release`.
+- Vulkan's shaders are SPIR-V made from the same HLSL as Direct3D 11's:
+  after changing `src/d3d11/hlsl.cpp`, `tools/spirv.sh` makes
+  `src/vk/spirv.h` again (it's committed; needs `glslang`, on macOS
+  `brew install glslang`). Vulkan's headers are in `third_party/vulkan`
+  (Khronos', Apache 2.0 / MIT); its loader, `vulkan-1.dll`, is the
+  system's, taken at run time.
 
 ## Where things are
 
@@ -75,15 +80,19 @@ Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
 | Direct3D 8 on Direct3D 11: the adapter, `CreateDevice` | `src/d3d11/direct3d.cpp` |
 | … the device's state (transforms, states, lights) | `src/d3d11/device.cpp` |
 | … textures, surfaces, buffers; pixel formats | `src/d3d11/resources.cpp` |
-| … drawing: states, buffers, textures, clear, Present | `src/d3d11/gpu.cpp` |
-| … the fixed-function pipeline as HLSL (and the shadows' part) | `src/d3d11/ffp.cpp` |
-| The sun's shadows: the shadow map, its casters, the game's own taken out | `src/d3d11/gpu.cpp` |
+| … what a draw takes from the state; what a frame draws before its picture (both renderers) | `src/d3d11/frame.cpp`, `frame.h` |
+| … drawing on Direct3D 11: states, buffers, textures, clear, Present | `src/d3d11/gpu.cpp` |
+| … drawing on Vulkan: the same, its memory, pipelines, swap chain | `src/vk/vk.cpp` |
+| … the fixed-function pipeline as HLSL (and the shadows' part) | `src/d3d11/hlsl.cpp` |
+| … that HLSL as SPIR-V for Vulkan | `tools/spirv.sh`, `tools/spirv.cpp` → `src/vk/spirv.h` |
+| The sun's shadows: where the shadow map looks from | `src/d3d11/frame.cpp` |
+| … the shadow map, its casters, the game's own taken out | `src/d3d11/gpu.cpp`, `src/vk/vk.cpp` |
 | The game's own unit shadows off; models culled with their shadows | `src/hook/render.cpp` |
-| Reflections on the water: the depth from the camera, the waves | `src/d3d11/gpu.cpp` |
-| … their shader (`ps_water`) | `src/d3d11/ffp.cpp` |
+| Reflections on the water: the depth from the camera, the waves | `src/d3d11/gpu.cpp`, `src/vk/vk.cpp` |
+| … their shader (`ps_water`) | `src/d3d11/hlsl.cpp` |
 | Which stage of the world a draw is (the water's, the opaque ones) | `src/hook/stages.cpp` |
-| Ambient occlusion and contact shadows: their passes | `src/d3d11/gpu.cpp` |
-| … their shaders (`AO_HLSL`) and how the world's draws take them | `src/d3d11/ffp.cpp` |
+| Ambient occlusion and contact shadows: their passes | `src/d3d11/gpu.cpp`, `src/vk/vk.cpp` |
+| … their shaders (`AO_HLSL`) and how the world's draws take them | `src/d3d11/hlsl.cpp` |
 | Hooking the IAT, patching code (probes, detours), the log | `src/hook/patch.cpp` |
 | The test in a Windows VM | `tests/windows/` |
 
@@ -231,11 +240,15 @@ wc3-run, without drawing the scene again.
   picture is stretched over it).
 - `resources.cpp`: textures, surfaces, vertex and index buffers keep
   their bytes in our memory; `Lock` gives the game a pointer to them.
-- `gpu.cpp`: each draw takes what it needs from the state (as wc3-run's
-  `snap`) and is recorded; a frame's draws (a batch) are drawn at
-  `Present`: the sun's shadow map first, then the picture.
+- `frame.cpp`: each draw takes what it needs from the state (as wc3-run's
+  `snap`: `Draw` in `frame.h`, the states as keys) and is given to the
+  renderer (`Backend`: Direct3D 11's or Vulkan's), which records it; a
+  frame's draws (a batch) are drawn at `Present`: the camera's depth, the
+  ambient occlusion and the sun's shadow map first (what they need:
+  `plan`, the same for both), then the picture.
+- `gpu.cpp`: Direct3D 11's renderer.
   - A shader per vertex format and shading, made the first time a draw
-    needs it (`ffp.cpp`, compiled by `d3dcompiler_47.dll`); the states
+    needs it (`hlsl.cpp`, compiled by `d3dcompiler_47.dll`); the states
     (texture stages, lights, material, fog, alpha test) are constants it
     branches on.
   - Blend, depth, rasterizer and sampler states made once each, and set
@@ -262,10 +275,45 @@ targets other than the back buffer, `CopyRects`, `UpdateTexture`,
 `GetFrontBuffer`, volume and cube textures, vertex and pixel shaders,
 gamma.
 
-### The sun's shadows (`src/d3d11/gpu.cpp`, `ffp.cpp`, `src/hook/render.cpp`)
+### Direct3D 8 on Vulkan (`src/vk/`)
 
-wc3-run's (its `gpu.rs` and `game/view.rs`), with `renderer=d3d11` and
-`shadows=1`.
+With `renderer=vulkan`: the same Direct3D 8 (`direct3d.cpp`,
+`device.cpp`, `resources.cpp`, `frame.cpp`), drawn by Vulkan (`vk.cpp`)
+instead of Direct3D 11, with every effect. Where Vulkan isn't (no
+`vulkan-1.dll`, no device of Vulkan 1.1 or later that draws to a window),
+Direct3D 11 draws, as with `renderer=d3d11`.
+
+- **Loading:** `vulkan-1.dll` and its functions are taken at run time.
+  The device: a discrete GPU first, then an integrated one, then any;
+  anisotropy, BC textures and wireframe if it has them.
+  `UJAPI_VK_VALIDATE=1` turns on the validation layer (if it's installed)
+  and logs what it says.
+- **Shaders:** one for every vertex format (`hlsl.cpp`'s generic one: what
+  the format has is in the constants), as SPIR-V (`spirv.h`); a pipeline
+  per vertex format, primitive and states, made the first time a draw
+  needs it. Inputs the format hasn't are read from a buffer of zeros.
+- **Direct3D's picture:** y down by a viewport of negative height (Vulkan
+  1.1), clockwise front faces, the depth bias and blend as Direct3D 11's.
+- **Frames:** two in flight, each with its command buffer, fence and
+  rings (vertices, indices, pixels on their way: 16 MB chunks; constants:
+  4 MB). Textures and static buffers are copied to the GPU's memory by
+  commands recorded before the batch's passes. One written again in its
+  batch gets a new copy, as on Direct3D 11. What a frame used is kept
+  until its fence says the GPU is done.
+- **Memory:** 64 MB blocks, parts of them given out (Vulkan allows few
+  allocations).
+- **Passes:** the camera's depth, the ambient occlusion (two), the sun's
+  shadow map, then the picture into a back buffer of the game's size,
+  copied for the water. The back buffer is stretched onto the swap
+  chain's image (vsync in full screen: FIFO, else mailbox or immediate).
+  The swap chain is made again when the window's size changes.
+- Points aren't drawn (a point's size is the shader's to say in Vulkan;
+  1.26a draws none in a game).
+
+### The sun's shadows (`src/d3d11/gpu.cpp`, `hlsl.cpp`, `src/vk/vk.cpp`, `src/hook/render.cpp`)
+
+wc3-run's (its `gpu.rs` and `game/view.rs`), with `renderer=d3d11` or
+`vulkan` and `shadows=1`.
 
 - **The sun:** the first directional light of the first lit draw of the
   world (a perspective camera over most of the picture). The shadow map
@@ -299,9 +347,9 @@ wc3-run's (its `gpu.rs` and `game/view.rs`), with `renderer=d3d11` and
   trees beside the picture still shadow the ground in it. The camera is
   each player's own: nothing of the game's state changes.
 
-### Reflections on the water (`src/d3d11/gpu.cpp`, `ffp.cpp`, `src/hook/stages.cpp`)
+### Reflections on the water (`src/d3d11/gpu.cpp`, `hlsl.cpp`, `src/vk/vk.cpp`, `src/hook/stages.cpp`)
 
-wc3-run's, with `renderer=d3d11` and `reflections=1`.
+wc3-run's, with `renderer=d3d11` or `vulkan` and `reflections=1`.
 
 - **Which draws are the water:** the world's draw of a stage (Game.dll
   +0x395620) is hooked, and the scene's two lists of models (opaque,
@@ -325,10 +373,10 @@ wc3-run's, with `renderer=d3d11` and `reflections=1`.
 - The game's camera looks down at 56 degrees: the water mirrors only
   what's tall and near its edge; a low camera (cinematics) shows more.
 
-### Ambient occlusion and contact shadows (`src/d3d11/gpu.cpp`, `ffp.cpp`)
+### Ambient occlusion and contact shadows (`src/d3d11/gpu.cpp`, `hlsl.cpp`, `src/vk/vk.cpp`)
 
-wc3-run's, with `renderer=d3d11`; `ssao=1`, `contact_shadows=1` (that
-one with our shadows).
+wc3-run's, with `renderer=d3d11` or `vulkan`; `ssao=1`,
+`contact_shadows=1` (that one with our shadows).
 
 - **From what:** the camera's depth of the frame's casters (half the
   picture, the reflections' too), drawn before the picture when a draw of
@@ -362,6 +410,17 @@ chat (`type.exe`: `SendInput` with `KEYEVENTF_UNICODE`, which is how a
 keyboard in any layout types). `MAP=` picks another map (Maps\Melee's,
 or a path under Maps; its extension kept). Screenshots go to `build/shot-*.png`, the
 log to `build/ujapi.log`. `start.ps1 menu` starts the game to the menu.
+`RENDERER=d3d11|vulkan|native` writes an `ujapi.ini` with it (without it,
+none: the defaults); `WAIT=` is how long the map loads (40 seconds).
+
+Vulkan in the VM: Parallels has no Vulkan driver, so Mesa's Dozen (Vulkan
+on Direct3D 12, here on the Microsoft Basic Render Driver: slow,
+software, not conformant, for testing only) is in `C:\Games\vk`
+(`vulkan_dzn.dll`, `dxil.dll`, `dzn_icd.x86.json`, from Mesa's 32-bit
+Windows build), registered nowhere: `VK_ICD='C:\Games\vk\dzn_icd.x86.json'`
+gives the loader only it (`VK_DRIVER_FILES`, set by `start.ps1`). The
+loader reads that only in the desktop session (a scheduled task), not
+over SSH. On a real machine the GPU's own driver is found as usual.
 
 Checked (2026-12-05, Windows 11, code page 1252, which has no Cyrillic):
 
@@ -383,5 +442,8 @@ Checked (2026-12-05, Windows 11, code page 1252, which has no Cyrillic):
 - `ujapi` with shadows: units, the gold mine, trees and buildings cast
   the sun's shadows; the units' round shadows and the game's own tree
   shadows are gone; the registry's `unitshadows` is still 1.
-- Not checked yet: the map list in the menu (names from `FindFirstFileA`);
+- `RENDERER=vulkan VK_ICD=… WAIT=90 run.sh` (Dozen): BootyBay looks as
+  with `renderer=d3d11`, the sun's shadows too; WildForestReflect's water
+  mirrors the shore, the ship and the trees as on Direct3D 11.
+- Not checked yet: Vulkan on a real GPU (its speed); the map list in the menu (names from `FindFirstFileA`);
   full screen.

@@ -2,7 +2,7 @@
 // gpu.rs `snap`), recorded; a frame's draws drawn at Present (a batch):
 // the sun's shadow map from its casters first, then the picture.
 //
-// - Shaders: one a vertex format and shading (ffp.cpp), compiled the first
+// - Shaders: one a vertex format and shading (hlsl.cpp), compiled the first
 //   time a draw needs it (the system's d3dcompiler_47.dll).
 // - States: blending, depth, rasterizer and samplers made the first time,
 //   kept by what they say; set again only when they change.
@@ -20,17 +20,17 @@
 // - Shadows (wc3-run's; ujapi.ini's shadows=0: the game's): the sun is the
 //   first directional light of what the world's camera draws; its shadow
 //   map covers what the camera sees of the ground. A lit draw of the world
-//   receives (ffp.cpp); one writing depth casts. The game's own: the
+//   receives (hlsl.cpp); one writing depth casts. The game's own: the
 //   units' round ones off (its option, render.cpp), the rest (buildings',
 //   trees', the map's .shd) taken out of its fog of war's textures, which
 //   hold both.
 // - Water reflections (wc3-run's; ujapi.ini's reflections=0: none): the
 //   draws of the game's water stage (src/hook/stages.cpp) mirror what's
-//   around (ffp.cpp's ps_water): the casters' depth from the camera (half
+//   around (hlsl.cpp's ps_water): the casters' depth from the camera (half
 //   size) drawn before the picture, the last picture with water kept.
 // - Ambient occlusion and contact shadows (wc3-run's; ujapi.ini's ssao=0,
 //   contact_shadows=0: none): from the same depth, before the picture
-//   (ffp.cpp's AO_HLSL), read by the draws of the world's opaque stages:
+//   (hlsl.cpp's AO_HLSL), read by the draws of the world's opaque stages:
 //   the sky's light taken where things close a place in, the sun's where a
 //   short way towards it is closed.
 #include "frame.h"

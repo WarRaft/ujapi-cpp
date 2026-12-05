@@ -43,6 +43,12 @@ add_library(ujapi_dll SHARED
     src/d3d11/hlsl.cpp
     src/vk/vk.cpp)
 set_target_properties(ujapi_dll PROPERTIES OUTPUT_NAME ujapi PREFIX "")
+# Vulkan's headers (its loader, vulkan-1.dll, is taken at run time).
+target_include_directories(ujapi_dll PRIVATE third_party/vulkan/include)
+if(NOT MSVC)
+    # Vulkan's structures are made as {sType} and filled after.
+    set_source_files_properties(src/vk/vk.cpp PROPERTIES COMPILE_OPTIONS -Wno-missing-field-initializers)
+endif()
 target_link_libraries(ujapi_dll PRIVATE d2d1 dwrite gdi32 dxguid)
 
 # Tests in a Windows VM (tests/windows): typing as a keyboard does.

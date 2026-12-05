@@ -3,8 +3,10 @@
 # start.ps1 ujapi: through ujapi.exe; start.ps1 plain: war3.exe alone;
 # start.ps1 menu: through ujapi.exe to the menu (the map list). The map
 # copied there (its extension kept): the second argument (Maps\Melee's,
-# or a path under Maps), else BootyBay.
-param([string]$Mode = 'ujapi', [string]$Map = '(2)BootyBay.w3m')
+# or a path under Maps), else BootyBay. The third: a Vulkan driver's .json,
+# the only one the loader is given (VK_DRIVER_FILES), if any.
+param([string]$Mode = 'ujapi', [string]$Map = '(2)BootyBay.w3m', [string]$VkIcd = '')
+if ($VkIcd) { $env:VK_DRIVER_FILES = $VkIcd }
 $game = 'C:\Games\WC3'
 Get-Process war3 -ErrorAction SilentlyContinue | Stop-Process -Force
 Start-Sleep -Milliseconds 500

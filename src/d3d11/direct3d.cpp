@@ -1,5 +1,6 @@
-// IDirect3D8: the adapter (Direct3D 11's, through DXGI), its modes (the
-// display's), what it can do (a fixed-function device), CreateDevice.
+// IDirect3D8: the adapter (Direct3D 11's, through DXGI, or Vulkan's
+// device), its modes (the display's), what it can do (a fixed-function
+// device), CreateDevice.
 #include "d3d8.h"
 #include "../hook/patch.h"
 
@@ -66,7 +67,11 @@ std::vector<std::pair<UINT, UINT>> modes() {
 class Direct3D final : public IDirect3D8 {
   public:
     ULONG refs = 1;
+    // Drawn by Vulkan (src/vk/vk.cpp), not Direct3D 11.
+    bool vulkan;
     std::vector<std::pair<UINT, UINT>> list = modes();
+
+    explicit Direct3D(bool vk) : vulkan(vk) {}
 
     STDMETHOD_(HRESULT, QueryInterface)(REFIID, void **out) override {
         *out = nullptr;
@@ -84,6 +89,11 @@ class Direct3D final : public IDirect3D8 {
     STDMETHOD_(UINT, GetAdapterCount)() override { return 1; }
     STDMETHOD(GetAdapterIdentifier)(UINT, DWORD, D3DADAPTER_IDENTIFIER8 *id) override {
         std::memset(id, 0, sizeof *id);
+        if (vulkan) {
+            std::strcpy(id->Driver, "ujapi vulkan");
+            vulkan_ready(id->Description, sizeof id->Description);
+            return D3D_OK;
+        }
         std::strcpy(id->Driver, "ujapi d3d11");
         std::strcpy(id->Description, "Direct3D 8 on Direct3D 11 (ujapi)");
         ID3D11Device *dev = nullptr;
@@ -155,6 +165,16 @@ class Direct3D final : public IDirect3D8 {
         if (!(behavior & D3DCREATE_FPU_PRESERVE)) {
             fpu_single();
         }
+        if (vulkan) {
+            Device *d = new Device(this, window, *p);
+            if (!d->start_vulkan()) {
+                d->Release();
+                return D3DERR_NOTAVAILABLE;
+            }
+            log("vulkan: device %ux%u (windowed %d)", d->width, d->height, p->Windowed);
+            *out = done(d, p);
+            return D3D_OK;
+        }
         ID3D11Device *dev = nullptr;
         ID3D11DeviceContext *ctx = nullptr;
         D3D_FEATURE_LEVEL got;
@@ -168,6 +188,12 @@ class Direct3D final : public IDirect3D8 {
             return D3DERR_NOTAVAILABLE;
         }
         log("d3d11: device %ux%u (windowed %d), feature level %x.%x", d->width, d->height, p->Windowed, got >> 12, got >> 8 & 0xF);
+        *out = done(d, p);
+        return D3D_OK;
+    }
+
+    // The parameters the game gave filled as the device made them.
+    static Device *done(Device *d, D3DPRESENT_PARAMETERS *p) {
         if (p->BackBufferWidth == 0 || p->BackBufferHeight == 0) {
             p->BackBufferWidth = d->width;
             p->BackBufferHeight = d->height;
@@ -175,8 +201,7 @@ class Direct3D final : public IDirect3D8 {
         if (p->BackBufferFormat == D3DFMT_UNKNOWN) {
             p->BackBufferFormat = D3DFMT_X8R8G8B8;
         }
-        *out = d;
-        return D3D_OK;
+        return d;
     }
 };
 
@@ -198,7 +223,14 @@ IDirect3D8 *create() {
         log("d3d11: no d3dcompiler_47.dll");
         return nullptr;
     }
-    return new Direct3D();
+    return new Direct3D(false);
+}
+
+IDirect3D8 *create_vulkan() {
+    if (!vulkan_ready(nullptr, 0)) {
+        return nullptr;
+    }
+    return new Direct3D(true);
 }
 
 } // namespace d11

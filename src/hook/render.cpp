@@ -30,6 +30,13 @@ using create8_t = IDirect3D8 *(WINAPI *)(UINT);
 create8_t system_create8;
 
 IDirect3D8 *WINAPI create8(UINT sdk) {
+    if (config().renderer == Renderer::VULKAN) {
+        if (IDirect3D8 *d = d11::create_vulkan()) {
+            log("render: Direct3D 8 on Vulkan");
+            return d;
+        }
+        log("render: no Vulkan: Direct3D 11 tried");
+    }
     if (IDirect3D8 *d = d11::create()) {
         log("render: Direct3D 8 on Direct3D 11");
         return d;
@@ -200,8 +207,6 @@ void renderer(HMODULE game) {
     case Renderer::NATIVE:
         return;
     case Renderer::VULKAN:
-        log("render: vulkan not made yet: the game's own Direct3D 8");
-        return;
     case Renderer::D3D11:
         break;
     }

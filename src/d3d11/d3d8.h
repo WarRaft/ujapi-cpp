@@ -26,6 +26,8 @@ namespace d11 {
 IDirect3D8 *create();
 // The same drawn by Vulkan (1.1 or later), if it's here (src/vk/vk.cpp).
 IDirect3D8 *create_vulkan();
+// Vulkan's instance made and a device chosen (its name copied to name).
+bool vulkan_ready(char *name, size_t size);
 
 class Device;
 
