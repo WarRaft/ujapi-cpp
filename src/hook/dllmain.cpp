@@ -27,6 +27,7 @@ void changed_known() {
         if (HMODULE m = GetModuleHandleA("game.dll")) {
             game_done = true;
             change(m, "Game.dll", true);
+            glyphs(m);
         }
     }
 }

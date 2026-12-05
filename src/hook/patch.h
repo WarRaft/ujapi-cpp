@@ -24,6 +24,22 @@ uint8_t *code(size_t size);
 // A `jmp` from `from` to `to` (5 bytes, E9 rel32).
 void jmp(uint8_t *from, const void *to);
 
+// The registers at a probe, as `pushad` leaves them; changed, they are
+// what the code goes on with.
+struct Regs {
+    uint32_t edi, esi, ebp, esp, ebx, edx, ecx, eax;
+};
+
+// Calls `f` at `at` (before the instructions there), then runs the `size`
+// bytes that were there (instructions that don't depend on where they are)
+// and goes on after them. `size` at least 5.
+bool probe(uint8_t *at, size_t size, void (*f)(Regs *));
+
+// Makes `at` jump to `to`; what calls the original: the first `size` bytes
+// (whole instructions that don't depend on where they are), then a jump
+// back. nullptr if it can't.
+void *detour(uint8_t *at, size_t size, void *to);
+
 // The log, next to ujapi.dll (ujapi.log).
 void log(const char *format, ...);
 

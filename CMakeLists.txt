@@ -29,8 +29,11 @@ add_library(ujapi_dll SHARED
     src/hook/patch.cpp
     src/hook/text.cpp
     src/hook/paths.cpp
-    src/hook/chat.cpp)
+    src/hook/chat.cpp
+    src/hook/glyphs.cpp
+    src/hook/sysfont.cpp)
 set_target_properties(ujapi_dll PROPERTIES OUTPUT_NAME ujapi PREFIX "")
+target_link_libraries(ujapi_dll PRIVATE d2d1 dwrite gdi32)
 
 # Tests in a Windows VM (tests/windows): typing as a keyboard does.
 add_executable(ujapi_type EXCLUDE_FROM_ALL tests/windows/type.cpp)

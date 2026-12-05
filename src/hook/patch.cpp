@@ -69,6 +69,54 @@ void jmp(uint8_t *from, const void *to) {
     std::memcpy(from + 1, &rel, 4);
 }
 
+namespace {
+
+// `jmp to` written at `at`, the rest of `size` bytes nops.
+bool jump_from(uint8_t *at, size_t size, const void *to) {
+    uint8_t b[16];
+    if (size < 5 || size > sizeof b) {
+        return false;
+    }
+    std::memset(b, 0x90, sizeof b);
+    b[0] = 0xE9;
+    int32_t rel = static_cast<int32_t>(reinterpret_cast<intptr_t>(to) - reinterpret_cast<intptr_t>(at + 5));
+    std::memcpy(b + 1, &rel, 4);
+    return write(at, b, size);
+}
+
+} // namespace
+
+bool probe(uint8_t *at, size_t size, void (*f)(Regs *)) {
+    uint8_t *c = code(64);
+    if (!c || size < 5 || size > 16) {
+        return false;
+    }
+    uint8_t *p = c;
+    *p++ = 0x9C; // pushfd
+    *p++ = 0x60; // pushad
+    *p++ = 0x54; // push esp
+    *p++ = 0xB8; // mov eax, f
+    uint32_t fn = static_cast<uint32_t>(reinterpret_cast<uintptr_t>(f));
+    std::memcpy(p, &fn, 4), p += 4;
+    *p++ = 0xFF, *p++ = 0xD0; // call eax
+    *p++ = 0x83, *p++ = 0xC4, *p++ = 0x04; // add esp, 4
+    *p++ = 0x61; // popad
+    *p++ = 0x9D; // popfd
+    std::memcpy(p, at, size), p += size;
+    jmp(p, at + size);
+    return jump_from(at, size, c);
+}
+
+void *detour(uint8_t *at, size_t size, void *to) {
+    uint8_t *c = code(32);
+    if (!c || size < 5 || size > 16) {
+        return nullptr;
+    }
+    std::memcpy(c, at, size);
+    jmp(c + size, at + size);
+    return jump_from(at, size, to) ? c : nullptr;
+}
+
 void log(const char *format, ...) {
     static wchar_t path[MAX_PATH];
     if (!path[0]) {

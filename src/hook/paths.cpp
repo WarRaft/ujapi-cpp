@@ -171,7 +171,7 @@ void paths(HMODULE module, const char *name) {
     // fclose take.
     if (HMODULE crt = GetModuleHandleA("MSVCR80.dll")) {
         if (!wfopen) {
-            wfopen = reinterpret_cast<wfopen_t>(GetProcAddress(crt, "_wfopen"));
+            wfopen = reinterpret_cast<wfopen_t>(reinterpret_cast<void *>(GetProcAddress(crt, "_wfopen")));
         }
         if (wfopen) {
             n += import(module, "MSVCR80.dll", "fopen", reinterpret_cast<void *>(fopen_utf8)) != nullptr;

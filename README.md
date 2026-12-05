@@ -5,7 +5,8 @@ inside: `ujapi.exe` starts the game's `war3.exe` with `ujapi.dll` loaded
 into it, and the DLL hooks the game's functions.
 
 - **Done:** paths in any language (maps and folders with Cyrillic names),
-  chat in any language.
+  chat in any language, any character drawn (the game's other fonts, then
+  the system's, color emoji too).
 - **Planned:** shadows, fog.
 
 Only 1.26a (Game.dll 1.26.0.6401): the launcher refuses any other
@@ -41,8 +42,10 @@ Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
 | The DLL's start; which modules are changed and when | `src/hook/dllmain.cpp` |
 | Paths in any language | `src/hook/paths.cpp` |
 | Chat in any language | `src/hook/chat.cpp` |
+| Any character drawn: the game's other fonts | `src/hook/glyphs.cpp` |
+| Any character drawn: the system's fonts | `src/hook/sysfont.cpp` |
 | UTF-8 ↔ UTF-16 | `src/hook/text.cpp` |
-| Hooking the IAT, patching code, the log | `src/hook/patch.cpp` |
+| Hooking the IAT, patching code (probes, detours), the log | `src/hook/patch.cpp` |
 | The test in a Windows VM | `tests/windows/` |
 
 ### The launcher (`src/launcher/main.cpp`)
@@ -65,7 +68,7 @@ Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
 On load, the DLL changes war3.exe and Storm.dll. war3.exe loads Game.dll
 with `LoadLibraryA`, which is ours by then (`paths.cpp`): Game.dll is
 changed as soon as it's loaded, before any of its code runs. Each module
-gets both changes, paths and chat. Changes are made through each
+gets both changes, paths and chat; Game.dll also gets the glyphs. Changes are made through each
 module's import table (IAT), so they apply only to these three modules.
 Other modules (Miles, drivers, Windows' own DLLs) keep their usual
 behavior.
@@ -124,10 +127,45 @@ UTF-8 of it.
   and goes on to the tables (+0x6c6b86), so a `WM_CHAR` from anywhere
   else is handled the game's own way.
 
-Wanted for later: a character that the game's font
-(`Fonts\FRIZQT__.TTF`, 277 characters) has no glyph for is not drawn:
-Ё, €, CJK, emoji. That is a separate task, drawing glyphs from the
-game's other fonts and the system's, as in wc3-run (`game/glyphs.rs`).
+### Any character drawn (`src/hook/glyphs.cpp`, `src/hook/sysfont.cpp`)
+
+The same as wc3-run's `game/glyphs.rs` and `fonts.rs`. The game draws
+text with FreeType, inside Game.dll. A glyph not yet in a font's cache
+(+0x7c5aa0) is rendered by +0x7c7cc0 (`FT_Get_Char_Index`,
+`FT_Load_Glyph`, `FT_Render_Glyph`, an 8-bit gray bitmap copied out with
+its metrics) and put on a page of the font's (+0x7c1c90: 256 by 256,
+A8R8G8B8). A character that the text's font (`Fonts\FRIZQT__.TTF`, 277
+characters: no Ё, €, CJK, emoji) has no glyph for came out as nothing,
+not even a gap.
+
+That render (+0x7c7cc0) is wrapped (a detour). When its face has no
+glyph for the character:
+
+1. The game's other fonts are tried in turn, smallest first (the Latin
+   ones before the CJK ones): `Fonts\*.ttf`, `.otf`, `.ttc` from the
+   `(listfile)` of each `*.mpq` in the game folder, read through Storm.dll
+   (ordinals 266, 268, 269, 265, 253, 252). Each is loaded as the game
+   loads a font (+0x7c9210, then looked up at +0x7c8430 in the table at
+   +0xae71f4) and rendered by the game's FreeType at the same size
+   (`FT_Set_Pixel_Sizes` +0x7cbbf0). In 1.26a, NIM has Ё and €;
+   DFHei and the others have CJK.
+2. Then the system draws it (`sysfont.cpp`): DirectWrite finds the first
+   of the system's fonts that has the character (Segoe UI, Arial, Segoe
+   UI Symbol, Microsoft YaHei, Yu Gothic, Meiryo, Malgun Gothic, Nirmala
+   UI, Ebrima, Segoe UI Emoji, then the rest; for an emoji, the color
+   fonts first), and Direct2D draws it white with its own colors (a DIB
+   section; `D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT`). The game's render
+   is then run for a character the face has (`H`, a stand-in), and right
+   after FreeType's render a probe at +0x7c7d1d replaces the slot's bitmap
+   and metrics with the system's glyph. The game lays it on the baseline
+   as its own, and the slot is put back afterwards.
+3. A glyph with colors of its own (an emoji) has them written onto its
+   page by a probe at +0x7c1e06, a row at a time as the game copies it.
+   The text's color tints it as it does any glyph (white: none).
+
+A character no font has is remembered (with its size) and not looked for
+again. No shaping or direction: Arabic letters stand alone, Hebrew goes
+left to right.
 
 ## Testing
 
@@ -143,7 +181,7 @@ log to `build/ujapi.log`. `start.ps1 menu` starts the game to the menu.
 Checked (2026-12-05, Windows 11, code page 1252, which has no Cyrillic):
 
 - `plain`: war3.exe alone doesn't load the map; the screen stays black.
-- `ujapi`: the map loads; the chat message `Привет, мир! ä` is sent and
-  shown as typed. Ё, €, 中 and 😀 are missing from the screen because the
-  font has no glyphs for them (see above).
+- `ujapi`: the map loads; the chat message `Привет, мир! Ёё ä € 中 😀` is
+  sent and drawn as typed: Ё and € from the game's NIM, 中 from its CJK
+  fonts, 😀 in color from Segoe UI Emoji.
 - Not checked yet: the map list in the menu (names from `FindFirstFileA`).

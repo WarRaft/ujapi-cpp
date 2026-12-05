@@ -9,6 +9,8 @@ namespace ujapi {
 void paths(HMODULE module, const char *name);
 // Typed text in any language (chat.cpp); `game` for Game.dll's own patch.
 void chat(HMODULE module, const char *name, bool game);
+// Any character drawn (glyphs.cpp), Game.dll's.
+void glyphs(HMODULE game);
 // A module loaded by the game (its LoadLibraryA): changed if it's one of
 // the game's (dllmain.cpp).
 void loaded(HMODULE module);
