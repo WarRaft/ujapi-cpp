@@ -78,6 +78,11 @@ class Texture final : public IDirect3DTexture8 {
     ID3D11ShaderResourceView *view = nullptr;
     // Its GPU copy's format (DXT as BC, the rest as BGRA8).
     DXGI_FORMAT gpu_format = DXGI_FORMAT_UNKNOWN;
+    // The batch (gpu.cpp) its GPU copy was last drawn in.
+    uint64_t batch = 0;
+    // The game's fog of war (its shadows in it too): copied without them
+    // when the shadows are ours.
+    bool fog = false;
 
     Texture(Device *d, UINT w, UINT h, UINT levels, DWORD usage, D3DFORMAT fmt);
     ~Texture();
@@ -139,6 +144,8 @@ struct Bytes {
     DWORD fvf_or_format;
     bool dirty = true;
     ID3D11Buffer *gpu = nullptr;
+    // The batch (gpu.cpp) its GPU copy was last drawn in.
+    uint64_t batch = 0;
     ~Bytes();
     bool dynamic() const { return (usage & D3DUSAGE_DYNAMIC) != 0; }
 };
@@ -333,8 +340,17 @@ void gpu_destroy(Gpu *g);
 // A texture's GPU copy, made or updated when it changed; nullptr: none.
 ID3D11ShaderResourceView *gpu_texture(Gpu *g, Texture *t);
 
+// Shadows of our own (the sun's, gpu.cpp): on (the game's units' round
+// ones then off), and how much of the sun a shadow takes (0 to 1).
+void set_shadows(bool on, float strength);
+bool shadows();
+// Which way our shadows fall (the last frame's sun, its light's way in the
+// world); false: we draw none.
+bool shadows_fall(float out[3]);
+
 // The fixed-function pipeline's shader for a vertex format (ffp.cpp):
-// HLSL with the entry points `vs` and `ps`.
+// HLSL with the entry points `vs` and `ps`, and for a transformed one
+// `vs_shadow` and `ps_shadow` (the sun's shadow map).
 std::string ffp_source(DWORD fvf, bool flat);
 
 // A vertex format's layout.

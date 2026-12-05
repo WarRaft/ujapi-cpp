@@ -6,6 +6,11 @@
 // operations, its fog. wc3-run's (src/win/d3d8/gpu.rs: COMMON_WGSL,
 // shader_source) in HLSL.
 //
+// The sun's shadows (wc3-run's): a lit draw of the world receives (the
+// sun's part of its vertex lighting kept apart, dn and sn, taken away
+// where the shadow map says so); `vs_shadow` and `ps_shadow` draw a caster
+// into the shadow map (the alpha test's holes kept).
+//
 // D3D 8's pixel centres are on integers, Direct3D 11's on halves:
 // pretransformed vertices are put half a pixel right and down, transformed
 // ones too (by their clip position).
@@ -51,6 +56,31 @@ SamplerState s0 : register(s0);
 SamplerState s1 : register(s1);
 SamplerState s2 : register(s2);
 SamplerState s3 : register(s3);
+// The sun's shadow map: where it sees from (light), 1 / its side, the
+// depth's bias, the shadows' strength; on.
+cbuffer S : register(b2) {
+    row_major float4x4 slight;
+    float4 sparams;
+    uint4 son;
+};
+Texture2D<float> smap : register(t4);
+SamplerComparisonState scmp : register(s4);
+
+// How much of the sun reaches a point (1 all): the shadow map compared at
+// 9 places around it, each filtered (a soft edge).
+float sunlit(float3 wp) {
+    float4 lp = mul(float4(wp, 1.0), slight);
+    float2 uv = float2(lp.x * 0.5 + 0.5, 0.5 - lp.y * 0.5);
+    if (any(uv < 0.0) || any(uv > 1.0) || lp.z > 1.0) return 1.0;
+    float d = lp.z - sparams.y;
+    float sum = 0.0;
+    [unroll] for (int y = -1; y <= 1; y++) {
+        [unroll] for (int x = -1; x <= 1; x++) {
+            sum += smap.SampleCmpLevelZero(scmp, uv + float2(x, y) * sparams.x * 1.5, d);
+        }
+    }
+    return 1.0 - sparams.z * (1.0 - sum / 9.0);
+}
 
 float4 expand4(float4 v, uint n) {
     if (n == 1u) return float4(v.x, 1.0, 0.0, 0.0);
@@ -129,6 +159,11 @@ float4 ps(Out i) : SV_Target {
     tx[3] = t3.Sample(s3, i.c3.xy);
     float4 dd = i.d;
     float4 ss = i.s;
+    if ((ex.x & 1u) != 0u && son.x != 0u) {
+        float f = sunlit(i.wpos);
+        dd = lerp(i.dn, i.d, f);
+        ss = float4(lerp(i.sn.rgb, i.s.rgb, f), i.s.a);
+    }
     float4 cur = dd;
     float4 tmp = float4(0.0, 0.0, 0.0, 0.0);
     [unroll] for (uint s = 0u; s < 4u; s++) {
@@ -208,8 +243,8 @@ std::string ffp_source(DWORD fvf, bool flat) {
     add(s,
         "struct Out {\n    float4 pos : SV_Position;\n    %sfloat4 d : COLOR0;\n    %sfloat4 s : COLOR1;\n"
         "    float4 c0 : TEXCOORD0;\n    float4 c1 : TEXCOORD1;\n    float4 c2 : TEXCOORD2;\n    float4 c3 : TEXCOORD3;\n"
-        "    float fog : TEXCOORD4;\n};\n",
-        fl, fl);
+        "    float fog : TEXCOORD4;\n    float3 wpos : TEXCOORD5;\n    %sfloat4 dn : COLOR2;\n    %sfloat4 sn : COLOR3;\n};\n",
+        fl, fl, fl, fl);
     s += COMMON;
     // A texture set by its number, as 4 components.
     s += "float4 tset(In i, uint k) {\n";
@@ -251,6 +286,9 @@ Out vs(In i) {
     o.pos = float4(x * wq, y * wq, i.p.z * wq, wq);
     float3 pe = float3(0.0, 0.0, i.p.z);
     float3 n = float3(0.0, 0.0, 0.0);
+    o.wpos = float3(0.0, 0.0, 0.0);
+    float4 dn = dif;
+    float4 sn = spe;
 )";
     } else {
         s += R"(    float4 p4 = float4(i.p, 1.0);
@@ -259,6 +297,7 @@ Out vs(In i) {
     c.y -= c.w / viewport.w;
     o.pos = c;
     float3 pe = mul(p4, wv).xyz;
+    o.wpos = mul(p4, world).xyz;
 )";
         if (l.normal >= 0) {
             s += "    float3 n = mul(float4(i.n, 0.0), wv).xyz;\n"
@@ -266,6 +305,7 @@ Out vs(In i) {
         } else {
             s += "    float3 n = float3(0.0, 0.0, 0.0);\n";
         }
+        s += "    float4 dn = dif;\n    float4 sn = spe;\n";
         s += R"(    if ((flags.x & 1u) != 0u) {
         float4 md = msrc(src.x, mat_d, dif, spe);
         float4 ms = msrc(src.y, mat_s, dif, spe);
@@ -274,12 +314,18 @@ Out vs(In i) {
         float3 ad = float3(0.0, 0.0, 0.0);
         float3 aa = float3(0.0, 0.0, 0.0);
         float3 asp = float3(0.0, 0.0, 0.0);
+        // The sun (the first directional light): its part apart, for the
+        // shadow.
+        uint sunk = 99u;
+        float3 ads = float3(0.0, 0.0, 0.0);
+        float3 asps = float3(0.0, 0.0, 0.0);
         for (uint k = 0u; k < flags.w; k++) {
             Light l = lt[k];
             float3 ld;
             float att = 1.0;
             if (l.p.w == 3.0) {
                 ld = -l.dir.xyz;
+                if (sunk == 99u) sunk = k;
             } else {
                 float3 v = l.p.xyz - pe;
                 float dist = length(v);
@@ -302,15 +348,21 @@ Out vs(In i) {
             float ndl = dot(n, ld);
             if (ndl > 0.0) {
                 ad += att * ndl * l.d.rgb;
+                if (k == sunk) ads = att * ndl * l.d.rgb;
                 if ((flags.x & 4u) != 0u) {
                     float3 eye = float3(0.0, 0.0, -1.0);
                     if ((flags.x & 16u) != 0u) eye = -normalize(pe);
                     float3 h = normalize(ld + eye);
                     float ndh = max(dot(n, h), 0.0);
-                    if (ndh > 0.0) asp += att * pow(ndh, fogp.w) * l.s.rgb;
+                    if (ndh > 0.0) {
+                        asp += att * pow(ndh, fogp.w) * l.s.rgb;
+                        if (k == sunk) asps = att * pow(ndh, fogp.w) * l.s.rgb;
+                    }
                 }
             }
         }
+        dn = saturate(float4(me.rgb + ma.rgb * (ambient.rgb + aa) + md.rgb * (ad - ads), md.a));
+        sn = saturate(float4(ms.rgb * (asp - asps), spe.a));
         dif = saturate(float4(me.rgb + ma.rgb * (ambient.rgb + aa) + md.rgb * ad, md.a));
         spe = saturate(float4(ms.rgb * asp, spe.a));
     }
@@ -322,10 +374,38 @@ Out vs(In i) {
     o.c1 = coords(i, 1u, pe, n);
     o.c2 = coords(i, 2u, pe, n);
     o.c3 = coords(i, 3u, pe, n);
+    o.dn = dn;
+    o.sn = sn;
     o.fog = (flags.z & 256u) != 0u ? length(pe) : pe.z;
     return o;
 }
 )";
+    if (!l.rhw) {
+        // The shadow pass: the vertex where the sun sees it, the first
+        // stage's coordinates for its alpha.
+        s += R"(struct SOut {
+    float4 pos : SV_Position;
+    float4 c0 : TEXCOORD0;
+};
+SOut vs_shadow(In i) {
+    SOut o;
+    float4 p4 = float4(i.p, 1.0);
+    o.pos = mul(mul(p4, world), slight);
+    o.c0 = coords(i, 0u, mul(p4, wv).xyz, float3(0.0, 0.0, 1.0));
+    return o;
+}
+void ps_shadow(SOut i) {
+    float a = t0.Sample(s0, i.c0.xy).a;
+    if ((sb[0].w & 1u) != 0u) {
+        if ((flags.x & 32u) != 0u) {
+            if (a * 255.0 < float((flags.y >> 8u) & 255u)) discard;
+        } else if ((ex.x & 2u) != 0u && a < 0.5) {
+            discard;
+        }
+    }
+}
+)";
+    }
     return s;
 }
 

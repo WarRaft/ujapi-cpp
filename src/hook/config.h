@@ -17,6 +17,11 @@ enum class Renderer {
 struct Config {
     // renderer=native|d3d11|vulkan (d3d11).
     Renderer renderer = Renderer::D3D11;
+    // shadows=1|0 (1): the sun's shadows of our own (d3d11), the game's
+    // otherwise.
+    bool shadows = true;
+    // shadow_strength= how much of the sun a shadow takes, 0 to 1 (0.5).
+    float shadow_strength = 0.5f;
 };
 
 const Config &config();

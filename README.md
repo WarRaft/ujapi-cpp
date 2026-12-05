@@ -7,9 +7,9 @@ into it, and the DLL hooks the game's functions.
 - **Done:** paths in any language (maps and folders with Cyrillic names),
   chat in any language, any character drawn (the game's other fonts, then
   the system's, color emoji too), the game's Direct3D 8 drawn by Direct3D
-  11 (as the game draws it, no effects yet).
-- **Planned:** the sun's shadows on Direct3D 11 (as wc3-run's), then
-  wc3-run's other effects; Vulkan as another renderer.
+  11, the sun's shadows (wc3-run's).
+- **Planned:** wc3-run's other effects (water reflections, ambient
+  occlusion, contact shadows); Vulkan as another renderer.
 
 Only 1.26a (Game.dll 1.26.0.6401): the launcher refuses any other
 version, and the DLL checks the game's bytes before patching them.
@@ -34,6 +34,10 @@ missing or not understood is its default):
 ; there's none of feature level 10.0 or later, the game's own);
 ; vulkan: not made yet (the game's own).
 renderer=d3d11
+; With d3d11: the sun's shadows of our own (1), or the game's (0).
+shadows=1
+; How much of the sun a shadow takes, 0 to 1.
+shadow_strength=0.5
 ```
 
 Both files are 32-bit, like the game. The MinGW build links its runtime
@@ -64,7 +68,9 @@ Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
 | … the device's state (transforms, states, lights) | `src/d3d11/device.cpp` |
 | … textures, surfaces, buffers; pixel formats | `src/d3d11/resources.cpp` |
 | … drawing: states, buffers, textures, clear, Present | `src/d3d11/gpu.cpp` |
-| … the fixed-function pipeline as HLSL | `src/d3d11/ffp.cpp` |
+| … the fixed-function pipeline as HLSL (and the shadows' part) | `src/d3d11/ffp.cpp` |
+| The sun's shadows: the shadow map, its casters, the game's own taken out | `src/d3d11/gpu.cpp` |
+| The game's own unit shadows off; models culled with their shadows | `src/hook/render.cpp` |
 | Hooking the IAT, patching code (probes, detours), the log | `src/hook/patch.cpp` |
 | The test in a Windows VM | `tests/windows/` |
 
@@ -213,7 +219,8 @@ wc3-run, without drawing the scene again.
 - `resources.cpp`: textures, surfaces, vertex and index buffers keep
   their bytes in our memory; `Lock` gives the game a pointer to them.
 - `gpu.cpp`: each draw takes what it needs from the state (as wc3-run's
-  `snap`) and draws at once.
+  `snap`) and is recorded; a frame's draws (a batch) are drawn at
+  `Present`: the sun's shadow map first, then the picture.
   - A shader per vertex format and shading, made the first time a draw
     needs it (`ffp.cpp`, compiled by `d3dcompiler_47.dll`); the states
     (texture stages, lights, material, fog, alpha test) are constants it
@@ -230,6 +237,9 @@ wc3-run, without drawing the scene again.
     and stretched onto the window at `Present` (no vsync in a window).
   - A `Clear` of the whole back buffer is Direct3D 11's; of a part, a
     triangle over it.
+  - What a recorded draw uses stays as it was until the batch is drawn: a
+    static buffer or a texture written again in its batch gets a new GPU
+    copy (the old one kept until then), a full ring a new ring.
 - Direct3D 8's pixel centres are on integers, Direct3D 11's on halves:
   vertices are moved half a pixel (pretransformed ones in pixels,
   transformed ones by their clip position).
@@ -238,6 +248,43 @@ Not done (logged when called; 1.26a doesn't call them in a game): render
 targets other than the back buffer, `CopyRects`, `UpdateTexture`,
 `GetFrontBuffer`, volume and cube textures, vertex and pixel shaders,
 gamma.
+
+### The sun's shadows (`src/d3d11/gpu.cpp`, `ffp.cpp`, `src/hook/render.cpp`)
+
+wc3-run's (its `gpu.rs` and `game/view.rs`), with `renderer=d3d11` and
+`shadows=1`.
+
+- **The sun:** the first directional light of the first lit draw of the
+  world (a perspective camera over most of the picture). The shadow map
+  (4096 by 4096, 32-bit depth) looks along it at what the camera sees of
+  the ground: the camera's corner rays cut at the ground's lowest and
+  highest heights (the ground's bounds from its vertices), 3000 units above
+  for the casters. Its texels are on a grid of their own size, so the
+  shadows' edges stay still while the camera moves.
+- **Casters:** the world's lit draws that write depth (units, buildings,
+  trees, doodads), drawn again from the sun, both faces, biased by their
+  slope; their alpha test's holes are kept (leaves).
+- **Receivers:** a lit draw of the world. Its vertex lighting is computed
+  with and without the sun; the shadow map, compared at 9 places (a soft
+  edge), says how much of the sun's part is taken, by `shadow_strength`
+  (0.5: the ground in a shadow about 60% as bright as in the sun, as the
+  game's own make it).
+- **The game's own shadows:** the units' round ones are its option
+  `unitshadows`, read as 0 (Game.dll's, Storm.dll's and war3.exe's
+  `RegQueryValueExA`) and not written (the registry keeps the player's).
+  The rest (buildings', trees', the map's `.shd`) are in the fog of war's
+  16x16 textures (A8R8G8B8, drawn with the identity world and vertex
+  format 0x112) together with the fog: they're copied to the GPU without
+  the shadows (a texel's alpha less what its blue says: a shadow's alpha
+  goes with its blue, 130 to 24).
+- **What the game draws:** a model is tested against the picture by its
+  sphere (+0x7b7510), the sphere its current sequence's (+0x509260). Both
+  are replaced: the sphere is every sequence's and the model's together (a
+  model whose sequence's extents were too small popped), and a model is
+  drawn while its shadow is in the picture (a capsule from it along the
+  sun, as far as the shadow of something its height reaches the ground):
+  trees beside the picture still shadow the ground in it. The camera is
+  each player's own: nothing of the game's state changes.
 
 ## Testing
 
@@ -259,5 +306,8 @@ Checked (2026-12-05, Windows 11, code page 1252, which has no Cyrillic):
 - `ujapi` with `renderer=d3d11` (Parallels' Direct3D 11, feature level
   11.0): the map, the menu and its scene look as with the game's own
   Direct3D 8 (`renderer=native`), the minimap too.
+- `ujapi` with shadows: units, the gold mine, trees and buildings cast
+  the sun's shadows; the units' round shadows and the game's own tree
+  shadows are gone; the registry's `unitshadows` is still 1.
 - Not checked yet: the map list in the menu (names from `FindFirstFileA`);
   full screen.

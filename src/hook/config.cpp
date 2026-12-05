@@ -3,6 +3,7 @@
 
 #include <windows.h>
 
+#include <cstdlib>
 #include <string>
 
 namespace ujapi {
@@ -46,7 +47,21 @@ const Config &config() {
     } else if (r == L"vulkan") {
         c.renderer = Renderer::VULKAN;
     }
-    log("config: renderer=%s", name(c.renderer));
+    std::wstring sh = text(ini, L"shadows");
+    if (sh == L"0") {
+        c.shadows = false;
+    } else if (sh == L"1") {
+        c.shadows = true;
+    }
+    std::wstring st = text(ini, L"shadow_strength");
+    if (!st.empty()) {
+        wchar_t *end = nullptr;
+        double v = std::wcstod(st.c_str(), &end);
+        if (end && *end == 0 && v >= 0 && v <= 1) {
+            c.shadow_strength = static_cast<float>(v);
+        }
+    }
+    log("config: renderer=%s shadows=%d shadow_strength=%.2f", name(c.renderer), c.shadows ? 1 : 0, c.shadow_strength);
     return c;
 }
 

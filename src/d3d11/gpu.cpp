@@ -1,5 +1,6 @@
 // The GPU's side: what a draw takes from the device's state (as wc3-run's
-// gpu.rs `snap`) set on Direct3D 11 and drawn at once.
+// gpu.rs `snap`), recorded; a frame's draws drawn at Present (a batch):
+// the sun's shadow map from its casters first, then the picture.
 //
 // - Shaders: one a vertex format and shading (ffp.cpp), compiled the first
 //   time a draw needs it (the system's d3dcompiler_47.dll).
@@ -13,11 +14,22 @@
 //   size is whole blocks, the rest as BGRA8).
 // - The picture: drawn into a texture of the back buffer's size (the
 //   game's), stretched onto the window at Present.
+// - What a recorded draw uses stays as it was: a static buffer or a
+//   texture written again in its batch is given a new GPU copy (the old
+//   kept until the batch is drawn), a ring that's full a new ring.
+// - Shadows (wc3-run's; ujapi.ini's shadows=0: the game's): the sun is the
+//   first directional light of what the world's camera draws; its shadow
+//   map covers what the camera sees of the ground. A lit draw of the world
+//   receives (ffp.cpp); one writing depth casts. The game's own: the
+//   units' round ones off (its option, render.cpp), the rest (buildings',
+//   trees', the map's .shd) taken out of its fog of war's textures, which
+//   hold both.
 #include "d3d8.h"
 #include "../hook/patch.h"
 
 #include <d3dcommon.h>
 
+#include <algorithm>
 #include <cfloat>
 #include <cmath>
 #include <cstring>
@@ -42,14 +54,75 @@ struct LightC {
     float d[4], s[4], a[4], p[4], dir[4], att[4], spot[4];
 };
 
+// The sun's shadow map's constants (ffp.cpp's cbuffer S).
+struct S {
+    float light[16];
+    float params[4];
+    uint32_t on[4];
+};
+
 struct Shader {
+    DWORD fvf = 0;
     ID3D11VertexShader *vs = nullptr;
     ID3D11PixelShader *ps = nullptr;
     ID3D11InputLayout *layout = nullptr;
     bool tried = false;
+    // The shadow pass's.
+    ID3D11VertexShader *svs = nullptr;
+    ID3D11PixelShader *sps = nullptr;
+    bool stried = false;
 };
 
 const UINT VRING = 32u << 20, IRING = 8u << 20;
+// The sun's shadow map's side.
+const UINT SHADOW = 4096;
+// Above the ground's highest point, how far a caster may stand and still
+// shadow it (a tree's top, a building's).
+const float CASTERS_ABOVE = 3000.0f;
+
+// A draw or a clear, recorded.
+struct Cmd {
+    bool clear;
+    bool indexed;
+    bool caster;
+    Shader *sh;
+    ID3D11BlendState *bs;
+    ID3D11DepthStencilState *ds;
+    ID3D11RasterizerState *rsx;
+    ID3D11SamplerState *smp[4];
+    ID3D11ShaderResourceView *srv[4];
+    D3D11_PRIMITIVE_TOPOLOGY topo;
+    ID3D11Buffer *vb;
+    UINT stride, voff;
+    ID3D11Buffer *ib;
+    DXGI_FORMAT ifmt;
+    UINT ioff;
+    UINT cnt, first;
+    INT base;
+    D3D11_VIEWPORT vp;
+    // Its constants: U's index, the lights' first and how many.
+    UINT u, l, ln;
+    // A clear's.
+    D3D11_RECT rect;
+    float color[4];
+    float z;
+    bool target, zbuffer, stencil;
+};
+
+// What a batch tells of the world it draws: the camera (view by
+// projection), the sun's way, the ground's bounds.
+struct World {
+    bool camera_set = false, sun_set = false, ground = false;
+    float camera[16];
+    float sun[3];
+    float lo[3], hi[3];
+};
+
+bool shadows_on = false;
+float strength = 0.5f;
+// The sun the last frame drew by.
+bool last_sun_set = false;
+float last_sun[3];
 
 using compile_t = HRESULT(WINAPI *)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO *, ID3DInclude *, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob **,
                                     ID3DBlob **);
@@ -133,6 +206,135 @@ float f(DWORD v) {
     return x;
 }
 
+bool invert(const float *m, double *inv) {
+    inv[0] = m[5] * m[10] * m[15] - m[5] * m[11] * m[14] - m[9] * m[6] * m[15] + m[9] * m[7] * m[14] + m[13] * m[6] * m[11] - m[13] * m[7] * m[10];
+    inv[4] = -m[4] * m[10] * m[15] + m[4] * m[11] * m[14] + m[8] * m[6] * m[15] - m[8] * m[7] * m[14] - m[12] * m[6] * m[11] + m[12] * m[7] * m[10];
+    inv[8] = m[4] * m[9] * m[15] - m[4] * m[11] * m[13] - m[8] * m[5] * m[15] + m[8] * m[7] * m[13] + m[12] * m[5] * m[11] - m[12] * m[7] * m[9];
+    inv[12] = -m[4] * m[9] * m[14] + m[4] * m[10] * m[13] + m[8] * m[5] * m[14] - m[8] * m[6] * m[13] - m[12] * m[5] * m[10] + m[12] * m[6] * m[9];
+    inv[1] = -m[1] * m[10] * m[15] + m[1] * m[11] * m[14] + m[9] * m[2] * m[15] - m[9] * m[3] * m[14] - m[13] * m[2] * m[11] + m[13] * m[3] * m[10];
+    inv[5] = m[0] * m[10] * m[15] - m[0] * m[11] * m[14] - m[8] * m[2] * m[15] + m[8] * m[3] * m[14] + m[12] * m[2] * m[11] - m[12] * m[3] * m[10];
+    inv[9] = -m[0] * m[9] * m[15] + m[0] * m[11] * m[13] + m[8] * m[1] * m[15] - m[8] * m[3] * m[13] - m[12] * m[1] * m[11] + m[12] * m[3] * m[9];
+    inv[13] = m[0] * m[9] * m[14] - m[0] * m[10] * m[13] - m[8] * m[1] * m[14] + m[8] * m[2] * m[13] + m[12] * m[1] * m[10] - m[12] * m[2] * m[9];
+    inv[2] = m[1] * m[6] * m[15] - m[1] * m[7] * m[14] - m[5] * m[2] * m[15] + m[5] * m[3] * m[14] + m[13] * m[2] * m[7] - m[13] * m[3] * m[6];
+    inv[6] = -m[0] * m[6] * m[15] + m[0] * m[7] * m[14] + m[4] * m[2] * m[15] - m[4] * m[3] * m[14] - m[12] * m[2] * m[7] + m[12] * m[3] * m[6];
+    inv[10] = m[0] * m[5] * m[15] - m[0] * m[7] * m[13] - m[4] * m[1] * m[15] + m[4] * m[3] * m[13] + m[12] * m[1] * m[7] - m[12] * m[3] * m[5];
+    inv[14] = -m[0] * m[5] * m[14] + m[0] * m[6] * m[13] + m[4] * m[1] * m[14] - m[4] * m[2] * m[13] - m[12] * m[1] * m[6] + m[12] * m[2] * m[5];
+    inv[3] = -m[1] * m[6] * m[11] + m[1] * m[7] * m[10] + m[5] * m[2] * m[11] - m[5] * m[3] * m[10] - m[9] * m[2] * m[7] + m[9] * m[3] * m[6];
+    inv[7] = m[0] * m[6] * m[11] - m[0] * m[7] * m[10] - m[4] * m[2] * m[11] + m[4] * m[3] * m[10] + m[8] * m[2] * m[7] - m[8] * m[3] * m[6];
+    inv[11] = -m[0] * m[5] * m[11] + m[0] * m[7] * m[9] + m[4] * m[1] * m[11] - m[4] * m[3] * m[9] - m[8] * m[1] * m[7] + m[8] * m[3] * m[5];
+    inv[15] = m[0] * m[5] * m[10] - m[0] * m[6] * m[9] - m[4] * m[1] * m[10] + m[4] * m[2] * m[9] + m[8] * m[1] * m[6] - m[8] * m[2] * m[5];
+    double det = m[0] * inv[0] + m[1] * inv[4] + m[2] * inv[8] + m[3] * inv[12];
+    if (std::fabs(det) < 1e-30) {
+        return false;
+    }
+    for (int i = 0; i < 16; i++) {
+        inv[i] /= det;
+    }
+    return true;
+}
+
+// The sun's view of what the camera sees of the ground (wc3-run's
+// light_space): an orthographic projection along the sun (D3D's matrix: x,
+// y to -1..1, depth to 0..1), and its depth's length. What the camera
+// sees: its frustum's corner rays cut at the ground's lowest and highest
+// heights, inside the ground's bounds; the depth from the casters above
+// it. Its pixels on a grid of their own size (still while the camera
+// moves).
+bool light_space(const World &w, float *m, float &depth) {
+    if (!w.camera_set || !w.sun_set || !w.ground) {
+        return false;
+    }
+    double inv[16];
+    if (!invert(w.camera, inv)) {
+        return false;
+    }
+    auto at = [&](float x, float y, float z, float *out) {
+        const double v[4] = {x, y, z, 1.0};
+        double r[4];
+        for (int j = 0; j < 4; j++) {
+            r[j] = v[0] * inv[j] + v[1] * inv[4 + j] + v[2] * inv[8 + j] + v[3] * inv[12 + j];
+        }
+        for (int j = 0; j < 3; j++) {
+            out[j] = static_cast<float>(r[j] / r[3]);
+        }
+    };
+    float pts[8][3];
+    int np = 0;
+    const float corners[4][2] = {{-1, -1}, {1, -1}, {-1, 1}, {1, 1}};
+    for (auto &c : corners) {
+        float n[3], fa[3];
+        at(c[0], c[1], 0, n);
+        at(c[0], c[1], 1, fa);
+        for (float z : {w.lo[2], w.hi[2]}) {
+            float dz = fa[2] - n[2];
+            float t = std::fabs(dz) > 1e-6f ? (z - n[2]) / dz : 1.0f;
+            t = t < 0 ? 0 : t > 1 ? 1 : t;
+            float *p = pts[np++];
+            for (int i = 0; i < 3; i++) {
+                p[i] = n[i] + t * (fa[i] - n[i]);
+            }
+            p[0] = p[0] < w.lo[0] ? w.lo[0] : p[0] > w.hi[0] ? w.hi[0] : p[0];
+            p[1] = p[1] < w.lo[1] ? w.lo[1] : p[1] > w.hi[1] ? w.hi[1] : p[1];
+        }
+    }
+    float len = std::sqrt(w.sun[0] * w.sun[0] + w.sun[1] * w.sun[1] + w.sun[2] * w.sun[2]);
+    if (len < 1e-6f) {
+        return false;
+    }
+    const float fw[3] = {w.sun[0] / len, w.sun[1] / len, w.sun[2] / len};
+    float up[3] = {0, 0, 1};
+    if (std::fabs(fw[2]) > 0.99f) {
+        up[1] = 1, up[2] = 0;
+    }
+    auto cross = [](const float *a, const float *b, float *r) {
+        r[0] = a[1] * b[2] - a[2] * b[1];
+        r[1] = a[2] * b[0] - a[0] * b[2];
+        r[2] = a[0] * b[1] - a[1] * b[0];
+    };
+    auto dot = [](const float *a, const float *b) { return a[0] * b[0] + a[1] * b[1] + a[2] * b[2]; };
+    float r[3], u[3];
+    cross(up, fw, r);
+    float rl = std::sqrt(dot(r, r));
+    for (float &x : r) {
+        x /= rl;
+    }
+    cross(fw, r, u);
+    float x0 = FLT_MAX, x1 = -FLT_MAX, y0 = FLT_MAX, y1 = -FLT_MAX, z0 = FLT_MAX, z1 = -FLT_MAX;
+    for (auto &p : pts) {
+        float x = dot(p, r), y = dot(p, u), z = dot(p, fw);
+        x0 = std::min(x0, x), x1 = std::max(x1, x);
+        y0 = std::min(y0, y), y1 = std::max(y1, y);
+        z0 = std::min(z0, z), z1 = std::max(z1, z);
+    }
+    // Casters above the ground stand toward the sun (a smaller depth).
+    z0 -= CASTERS_ABOVE;
+    z1 += 64.0f;
+    float side = std::max(std::ceil(std::max(x1 - x0, y1 - y0) / 256.0f), 1.0f) * 256.0f;
+    float texel = side / SHADOW;
+    auto snap = [&](float c) { return std::floor((c - side / 2) / texel) * texel; };
+    float ox = snap((x0 + x1) / 2), oy = snap((y0 + y1) / 2);
+    depth = z1 - z0;
+    float sx = 2.0f / side, sz = 1.0f / depth;
+    // p * M: X = (p.r - ox) * sx - 1, Y = (p.u - oy) * sx - 1, Z = (p.f - z0) * sz.
+    const float mm[16] = {r[0] * sx, u[0] * sx, fw[0] * sz, 0, r[1] * sx, u[1] * sx, fw[1] * sz, 0,
+                          r[2] * sx, u[2] * sx, fw[2] * sz, 0, -ox * sx - 1, -oy * sx - 1, -z0 * sz, 1};
+    std::memcpy(m, mm, sizeof mm);
+    return true;
+}
+
+// The game's fog texture without its shadows (wc3-run's fog_only). A
+// texel is the fog's black (alpha to 0xE6) and the shadows' blue-black
+// (0x0C0C18, alpha 0x82 where whole) added: a shadow's alpha goes with its
+// blue (130 to 24), the rest is the fog's.
+void fog_only(std::vector<uint8_t> &px) {
+    for (size_t i = 0; i + 3 < px.size(); i += 4) {
+        float a = px[i + 3] - px[i] * (130.0f / 24.0f);
+        a = a < 0 ? 0 : a > 255 ? 255 : a;
+        px[i] = px[i + 1] = px[i + 2] = 0;
+        px[i + 3] = static_cast<uint8_t>(std::lround(a));
+    }
+}
+
 } // namespace
 
 struct Gpu {
@@ -150,11 +352,25 @@ struct Gpu {
     UINT width = 0, height = 0;
     ID3D11Buffer *vring = nullptr, *iring = nullptr;
     UINT vat = VRING, iat = IRING;
-    ID3D11Buffer *cu = nullptr, *cl = nullptr, *cc = nullptr;
-    U last_u;
-    bool have_u = false;
-    LightC last_l[8];
-    UINT last_ln = ~0u;
+    ID3D11Buffer *cu = nullptr, *cl = nullptr, *cc = nullptr, *cs = nullptr;
+    // The sun's shadow map.
+    ID3D11Texture2D *smap = nullptr;
+    ID3D11DepthStencilView *smap_dsv = nullptr;
+    ID3D11ShaderResourceView *smap_srv = nullptr;
+    ID3D11SamplerState *scmp = nullptr;
+    ID3D11DepthStencilState *shadow_ds = nullptr;
+    ID3D11RasterizerState *shadow_rs = nullptr;
+    // The batch: its commands, their constants, what they use (a reference
+    // each, given back once it's drawn).
+    std::vector<Cmd> cmds;
+    std::vector<U> us;
+    std::vector<LightC> ls;
+    std::vector<IUnknown *> keep;
+    // How many lights the last recorded ones were (the next draw's the same,
+    // not recorded again).
+    UINT last_ln = 0;
+    uint64_t batch = 1;
+    World world;
     std::map<uint64_t, Shader> shaders;
     std::map<uint32_t, ID3D11BlendState *> blends;
     std::map<uint32_t, ID3D11DepthStencilState *> depths;
@@ -183,19 +399,43 @@ struct Gpu {
         DXGI_FORMAT ifmt;
         UINT ioff;
         D3D11_VIEWPORT vp;
-        bool targets;
+        UINT u, l, ln;
     } bound;
 
     void forget() {
         std::memset(&bound, 0, sizeof bound);
         bound.topo = D3D11_PRIMITIVE_TOPOLOGY_UNDEFINED;
+        bound.u = bound.l = bound.ln = ~0u;
     }
+
+    // Kept until the batch is drawn.
+    void use(Bytes &b) {
+        if (b.batch != batch) {
+            b.batch = batch;
+            b.gpu->AddRef();
+            keep.push_back(b.gpu);
+        }
+    }
+    void use(Texture *t) {
+        if (t->batch != batch) {
+            t->batch = batch;
+            t->view->AddRef();
+            keep.push_back(t->view);
+        }
+    }
+    // The batch drawn: the shadow map, then the picture.
+    void submit();
+    void shadow_pass();
+    void issue(const Cmd &c);
+    void clear_rect(const Cmd &c);
+    bool shadow_shader(Shader *s);
+    bool make_buffer(UINT size, UINT bind, ID3D11Buffer *&out);
 
     // The back buffer and depth of the game's size, set as the targets.
     bool targets(UINT w, UINT h);
     bool window_targets();
-    // Bytes put in a ring: their offset.
-    UINT put(ID3D11Buffer *ring, UINT &at, UINT size, const void *data, UINT ring_size);
+    // Bytes put in a ring: their offset (~0u: not put).
+    UINT put(ID3D11Buffer *&ring, UINT &at, UINT size, const void *data, UINT ring_size, UINT bind);
     ID3D11Buffer *static_buffer(Bytes &b);
     Shader *shader(DWORD fvf, bool flat);
     ID3D11BlendState *blend(uint32_t key);
@@ -269,16 +509,34 @@ bool Gpu::window_targets() {
     return SUCCEEDED(hr);
 }
 
-UINT Gpu::put(ID3D11Buffer *ring, UINT &at, UINT size, const void *data, UINT ring_size) {
+bool Gpu::make_buffer(UINT size, UINT bind, ID3D11Buffer *&out) {
+    D3D11_BUFFER_DESC bd = {};
+    bd.ByteWidth = size;
+    bd.Usage = D3D11_USAGE_DYNAMIC;
+    bd.BindFlags = bind;
+    bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+    return SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &out));
+}
+
+UINT Gpu::put(ID3D11Buffer *&ring, UINT &at, UINT size, const void *data, UINT ring_size, UINT bind) {
     UINT o = (at + 15) & ~15u;
     D3D11_MAP how = D3D11_MAP_WRITE_NO_OVERWRITE;
     if (o + size > ring_size) {
         o = 0;
         how = D3D11_MAP_WRITE_DISCARD;
+        if (!cmds.empty()) {
+            // What the batch drew from it is still to be drawn: a new ring,
+            // the old kept until then.
+            keep.push_back(ring);
+            ring = nullptr;
+            if (!make_buffer(ring_size, bind, ring)) {
+                return ~0u;
+            }
+        }
     }
     D3D11_MAPPED_SUBRESOURCE m;
     if (FAILED(ctx->Map(ring, 0, how, 0, &m))) {
-        return 0;
+        return ~0u;
     }
     std::memcpy(static_cast<uint8_t *>(m.pData) + o, data, size);
     ctx->Unmap(ring, 0);
@@ -288,7 +546,13 @@ UINT Gpu::put(ID3D11Buffer *ring, UINT &at, UINT size, const void *data, UINT ri
 
 ID3D11Buffer *Gpu::static_buffer(Bytes &b) {
     if (b.gpu && !b.dirty) {
+        use(b);
         return b.gpu;
+    }
+    if (b.gpu && b.batch == batch) {
+        // Drawn in this batch as it was: a new copy.
+        release(b.gpu);
+        b.batch = 0;
     }
     if (!b.gpu) {
         D3D11_BUFFER_DESC bd = {};
@@ -302,6 +566,7 @@ ID3D11Buffer *Gpu::static_buffer(Bytes &b) {
     D3D11_BOX box = {0, 0, 0, static_cast<UINT>(b.mem.size()), 1, 1};
     ctx->UpdateSubresource(b.gpu, 0, &box, b.mem.data(), 0, 0);
     b.dirty = false;
+    use(b);
     return b.gpu;
 }
 
@@ -311,6 +576,7 @@ Shader *Gpu::shader(DWORD fvf, bool flat) {
         return s.vs ? &s : nullptr;
     }
     s.tried = true;
+    s.fvf = fvf;
     std::string src = ffp_source(fvf, flat);
     ID3DBlob *v = compile(src, "vs", "vs_4_0");
     ID3DBlob *p = compile(src, "ps", "ps_4_0");
@@ -463,14 +729,42 @@ ID3D11SamplerState *Gpu::sampler(uint32_t key) {
     return s;
 }
 
+// The shadow pass's shaders of a vertex format (its transformed ones).
+bool Gpu::shadow_shader(Shader *s) {
+    if (s->stried) {
+        return s->svs != nullptr;
+    }
+    s->stried = true;
+    std::string src = ffp_source(s->fvf, false);
+    ID3DBlob *v = compile(src, "vs_shadow", "vs_4_0");
+    ID3DBlob *p = compile(src, "ps_shadow", "ps_4_0");
+    if (v && p) {
+        dev->CreateVertexShader(v->GetBufferPointer(), v->GetBufferSize(), nullptr, &s->svs);
+        dev->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, &s->sps);
+    }
+    if (v) {
+        v->Release();
+    }
+    if (p) {
+        p->Release();
+    }
+    if (!s->svs || !s->sps) {
+        release(s->svs);
+        release(s->sps);
+        return false;
+    }
+    return true;
+}
+
 void Gpu::bind_common() {
-    ID3D11Buffer *b[2] = {cu, cl};
-    ctx->VSSetConstantBuffers(0, 2, b);
-    ctx->PSSetConstantBuffers(0, 2, b);
+    ID3D11Buffer *b[3] = {cu, cl, cs};
+    ctx->VSSetConstantBuffers(0, 3, b);
+    ctx->PSSetConstantBuffers(0, 3, b);
     ctx->OMSetRenderTargets(1, &back_rtv, dsv);
     D3D11_RECT r = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     ctx->RSSetScissorRects(1, &r);
-    bound.targets = true;
+    ctx->PSSetShaderResources(4, 1, &smap_srv);
+    ctx->PSSetSamplers(4, 1, &scmp);
 }
 
 Gpu *gpu_create(Device *d, ID3D11Device *dev, ID3D11DeviceContext *ctx) {
@@ -504,17 +798,50 @@ Gpu *gpu_create(Device *d, ID3D11Device *dev, ID3D11DeviceContext *ctx) {
         gpu_destroy(g);
         return nullptr;
     }
-    auto buffer = [&](UINT size, UINT bind, ID3D11Buffer *&out) {
-        D3D11_BUFFER_DESC bd = {};
-        bd.ByteWidth = size;
-        bd.Usage = D3D11_USAGE_DYNAMIC;
-        bd.BindFlags = bind;
-        bd.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
-        return SUCCEEDED(dev->CreateBuffer(&bd, nullptr, &out));
-    };
+    auto buffer = [&](UINT size, UINT bind, ID3D11Buffer *&out) { return g->make_buffer(size, bind, out); };
     bool ok = buffer(VRING, D3D11_BIND_VERTEX_BUFFER, g->vring) && buffer(IRING, D3D11_BIND_INDEX_BUFFER, g->iring) &&
               buffer(sizeof(U), D3D11_BIND_CONSTANT_BUFFER, g->cu) && buffer(sizeof(LightC) * 8, D3D11_BIND_CONSTANT_BUFFER, g->cl) &&
-              buffer(32, D3D11_BIND_CONSTANT_BUFFER, g->cc);
+              buffer(32, D3D11_BIND_CONSTANT_BUFFER, g->cc) && buffer(sizeof(S), D3D11_BIND_CONSTANT_BUFFER, g->cs);
+    // The sun's shadow map (1 by 1 without our shadows: bound all the same).
+    {
+        D3D11_TEXTURE2D_DESC t = {};
+        t.Width = t.Height = shadows_on ? SHADOW : 1;
+        t.MipLevels = t.ArraySize = 1;
+        t.Format = DXGI_FORMAT_R32_TYPELESS;
+        t.SampleDesc.Count = 1;
+        t.Usage = D3D11_USAGE_DEFAULT;
+        t.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+        D3D11_DEPTH_STENCIL_VIEW_DESC dv = {};
+        dv.Format = DXGI_FORMAT_D32_FLOAT;
+        dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+        D3D11_SHADER_RESOURCE_VIEW_DESC sv = {};
+        sv.Format = DXGI_FORMAT_R32_FLOAT;
+        sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+        sv.Texture2D.MipLevels = 1;
+        ok = ok && SUCCEEDED(dev->CreateTexture2D(&t, nullptr, &g->smap)) && SUCCEEDED(dev->CreateDepthStencilView(g->smap, &dv, &g->smap_dsv)) &&
+             SUCCEEDED(dev->CreateShaderResourceView(g->smap, &sv, &g->smap_srv));
+        D3D11_SAMPLER_DESC sd = {};
+        sd.Filter = D3D11_FILTER_COMPARISON_MIN_MAG_LINEAR_MIP_POINT;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_CLAMP;
+        sd.ComparisonFunc = D3D11_COMPARISON_LESS_EQUAL;
+        sd.MaxLOD = FLT_MAX;
+        ok = ok && SUCCEEDED(dev->CreateSamplerState(&sd, &g->scmp));
+        // Depth only, both faces, biased by its slope.
+        D3D11_DEPTH_STENCIL_DESC dd = {};
+        dd.DepthEnable = TRUE;
+        dd.DepthWriteMask = D3D11_DEPTH_WRITE_MASK_ALL;
+        dd.DepthFunc = D3D11_COMPARISON_LESS_EQUAL;
+        ok = ok && SUCCEEDED(dev->CreateDepthStencilState(&dd, &g->shadow_ds));
+        D3D11_RASTERIZER_DESC rd = {};
+        rd.FillMode = D3D11_FILL_SOLID;
+        rd.CullMode = D3D11_CULL_NONE;
+        rd.SlopeScaledDepthBias = 1.5f;
+        rd.DepthClipEnable = TRUE;
+        ok = ok && SUCCEEDED(dev->CreateRasterizerState(&rd, &g->shadow_rs));
+        if (ok) {
+            g->ctx->ClearDepthStencilView(g->smap_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+        }
+    }
     ID3DBlob *bv = compile(BLIT, "vs", "vs_4_0"), *bp = compile(BLIT, "ps", "ps_4_0");
     ID3DBlob *cv = compile(CLEAR, "vs", "vs_4_0"), *cp = compile(CLEAR, "ps", "ps_4_0");
     ok = ok && bv && bp && cv && cp;
@@ -565,10 +892,15 @@ void gpu_destroy(Gpu *g) {
     if (g->ctx) {
         g->ctx->ClearState();
     }
+    for (IUnknown *k : g->keep) {
+        k->Release();
+    }
     for (auto &s : g->shaders) {
         release(s.second.vs);
         release(s.second.ps);
         release(s.second.layout);
+        release(s.second.svs);
+        release(s.second.sps);
     }
     for (auto &b : g->blends) {
         release(b.second);
@@ -591,6 +923,13 @@ void gpu_destroy(Gpu *g) {
     release(g->cu);
     release(g->cl);
     release(g->cc);
+    release(g->cs);
+    release(g->smap_srv);
+    release(g->smap_dsv);
+    release(g->smap);
+    release(g->scmp);
+    release(g->shadow_ds);
+    release(g->shadow_rs);
     release(g->vring);
     release(g->iring);
     release(g->back_srv);
@@ -605,7 +944,14 @@ void gpu_destroy(Gpu *g) {
 
 ID3D11ShaderResourceView *gpu_texture(Gpu *g, Texture *t) {
     if (t->view && !t->dirty) {
+        g->use(t);
         return t->view;
+    }
+    if (t->gpu && t->batch == g->batch) {
+        // Drawn in this batch as it was: a new copy.
+        release(t->view);
+        release(t->gpu);
+        t->batch = 0;
     }
     const Level &l0 = t->levels[0];
     DXGI_FORMAT f = DXGI_FORMAT_B8G8R8A8_UNORM;
@@ -642,13 +988,34 @@ ID3D11ShaderResourceView *gpu_texture(Gpu *g, Texture *t) {
         const Level &l = t->levels[i];
         if (f == DXGI_FORMAT_B8G8R8A8_UNORM) {
             std::vector<uint8_t> px = to_bgra(t->fmt, l.w, l.h, l.pitch, l.mem.data());
+            if (t->fog && shadows_on) {
+                fog_only(px);
+            }
             g->ctx->UpdateSubresource(t->gpu, i, nullptr, px.data(), l.w * 4, 0);
         } else {
             g->ctx->UpdateSubresource(t->gpu, i, nullptr, l.mem.data(), l.pitch, 0);
         }
     }
     t->dirty = false;
+    g->use(t);
     return t->view;
+}
+
+void set_shadows(bool on, float s) {
+    shadows_on = on;
+    strength = s < 0 ? 0 : s > 1 ? 1 : s;
+}
+
+bool shadows() {
+    return shadows_on;
+}
+
+bool shadows_fall(float out[3]) {
+    if (!shadows_on || !last_sun_set) {
+        return false;
+    }
+    std::memcpy(out, last_sun, sizeof last_sun);
+    return true;
 }
 
 void Device::draw(D3DPRIMITIVETYPE type, UINT count, const Source &src) {
@@ -710,9 +1077,86 @@ void Device::draw(D3DPRIMITIVETYPE type, UINT count, const Source &src) {
         }
         return static_cast<uint32_t>(at[2 * i] | at[2 * i + 1] << 8);
     };
+    // The draw's place in the world (as wc3-run's snap): the world's camera
+    // (perspective, most of the picture), lit, its world matrix the identity
+    // (the ground; what's skinned on the CPU).
+    bool lit = rs[D3DRS_LIGHTING] != 0 && !l.rhw;
+    bool in_world = !l.rhw && projection._34 != 0 && (height == 0 || 2 * viewport.Height >= height);
+    static const D3DMATRIX IDENTITY = {{{1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1}}};
+    bool identity = std::memcmp(&world, &IDENTITY, sizeof world) == 0;
+    // The game's fog of war (16x16 textures over the ground, its shadows in
+    // them too): copied without the shadows when we make our own.
+    bool fog = false;
+    if (shadows_on && in_world && identity && fvf == 0x112 && textures[0]) {
+        Texture *t = static_cast<Texture *>(textures[0]);
+        if (t->fmt == D3DFMT_A8R8G8B8 && t->levels[0].w == 16 && t->levels[0].h == 16) {
+            fog = true;
+            if (!t->fog) {
+                t->fog = true;
+                t->dirty = true;
+            }
+        }
+    }
+    // The lights on (8 at most): the sun the first directional one.
+    const D3DLIGHT8 *on[8];
+    UINT ln = 0;
+    const D3DLIGHT8 *sun = nullptr;
+    for (auto &e : lights) {
+        if (e.second.on && ln < 8) {
+            on[ln++] = &e.second.light;
+            if (!sun && e.second.light.Type == D3DLIGHT_DIRECTIONAL) {
+                sun = &e.second.light;
+            }
+        }
+    }
+    World &w = g->world;
+    if (in_world) {
+        if (!w.camera_set) {
+            mul(view, projection, w.camera);
+            w.camera_set = true;
+        }
+        if (lit && !w.sun_set && sun) {
+            w.sun[0] = sun->Direction.x, w.sun[1] = sun->Direction.y, w.sun[2] = sun->Direction.z;
+            w.sun_set = true;
+            std::memcpy(last_sun, w.sun, sizeof last_sun);
+            last_sun_set = true;
+        }
+    }
+    bool ground = shadows_on && in_world && lit && identity && !fog;
+    // The ground's bounds grown by its vertices (their positions first).
+    auto grow = [&](const uint8_t *data, UINT bytes) {
+        if (!ground || stride < 12) {
+            return;
+        }
+        float lo[3], hi[3];
+        for (int k = 0; k < 3; k++) {
+            lo[k] = w.ground ? w.lo[k] : FLT_MAX;
+            hi[k] = w.ground ? w.hi[k] : -FLT_MAX;
+        }
+        for (UINT o = 0; o + stride <= bytes; o += stride) {
+            float p[3];
+            std::memcpy(p, data + o, 12);
+            for (int k = 0; k < 3; k++) {
+                if (std::isfinite(p[k])) {
+                    lo[k] = std::min(lo[k], p[k]);
+                    hi[k] = std::max(hi[k], p[k]);
+                }
+            }
+        }
+        if (lo[0] <= hi[0]) {
+            std::memcpy(w.lo, lo, sizeof lo);
+            std::memcpy(w.hi, hi, sizeof hi);
+            w.ground = true;
+        }
+    };
     auto vertices = [&](const uint8_t *data, UINT bytes) {
-        vb = g->vring;
-        voff = g->put(g->vring, g->vat, bytes, data, VRING);
+        grow(data, bytes);
+        voff = g->put(g->vring, g->vat, bytes, data, VRING, D3D11_BIND_VERTEX_BUFFER);
+        vb = voff == ~0u ? nullptr : g->vring;
+    };
+    auto put_indices = [&](UINT bytes, const void *data) {
+        ioff = g->put(g->iring, g->iat, bytes, data, IRING, D3D11_BIND_INDEX_BUFFER);
+        ib = ioff == ~0u ? nullptr : g->iring;
     };
     if (src.kind == Source::STREAM || src.kind == Source::INDEXED) {
         if (!stream) {
@@ -773,8 +1217,7 @@ void Device::draw(D3DPRIMITIVETYPE type, UINT count, const Source &src) {
             ifmt = wide ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
             first = src.start;
         } else {
-            ib = g->iring;
-            ioff = g->put(g->iring, g->iat, n * isz, ix.mem.data() + src.start * isz, IRING);
+            put_indices(n * isz, ix.mem.data() + src.start * isz);
             ifmt = wide ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
         }
         break;
@@ -803,8 +1246,7 @@ void Device::draw(D3DPRIMITIVETYPE type, UINT count, const Source &src) {
             fan_list([&](UINT k) { return read_index(at, src.wide, k); });
         } else {
             UINT isz = src.wide ? 4 : 2;
-            ib = g->iring;
-            ioff = g->put(g->iring, g->iat, n * isz, at, IRING);
+            put_indices(n * isz, at);
             ifmt = src.wide ? DXGI_FORMAT_R32_UINT : DXGI_FORMAT_R16_UINT;
         }
         break;
@@ -817,13 +1259,15 @@ void Device::draw(D3DPRIMITIVETYPE type, UINT count, const Source &src) {
         if (g->fan.empty()) {
             return;
         }
-        ib = g->iring;
-        ioff = g->put(g->iring, g->iat, static_cast<UINT>(g->fan.size() * 4), g->fan.data(), IRING);
+        put_indices(static_cast<UINT>(g->fan.size() * 4), g->fan.data());
         ifmt = DXGI_FORMAT_R32_UINT;
         cnt = static_cast<UINT>(g->fan.size());
         indexed = true;
         // The list's indices say the vertices themselves.
         first = 0;
+    }
+    if (indexed && !ib) {
+        return;
     }
 
     // The viewport, inside the back buffer.
@@ -887,18 +1331,16 @@ void Device::draw(D3DPRIMITIVETYPE type, UINT count, const Source &src) {
             smp[s] = g->sampler(1 | 1 << 3 | 1 << 8 | 1 << 11);
         }
     }
-    bool lit = rs[D3DRS_LIGHTING] != 0 && !l.rhw;
     DWORD mode = rs[D3DRS_FOGTABLEMODE] ? rs[D3DRS_FOGTABLEMODE] : l.rhw ? 0 : rs[D3DRS_FOGVERTEXMODE];
     uint32_t fog_mode = mode >= 1 && mode <= 3 ? mode : 0;
     LightC lc[8];
-    UINT ln = 0;
+    if (!lit) {
+        ln = 0;
+    }
     if (lit) {
-        for (auto &e : lights) {
-            if (!e.second.on || ln == 8) {
-                continue;
-            }
-            const D3DLIGHT8 &x = e.second.light;
-            LightC &c = lc[ln++];
+        for (UINT k = 0; k < ln; k++) {
+            const D3DLIGHT8 &x = *on[k];
+            LightC &c = lc[k];
             std::memcpy(c.d, &x.Diffuse, 16);
             std::memcpy(c.s, &x.Specular, 16);
             std::memcpy(c.a, &x.Ambient, 16);
@@ -932,29 +1374,13 @@ void Device::draw(D3DPRIMITIVETYPE type, UINT count, const Source &src) {
     u.src[2] = source(rs[D3DRS_AMBIENTMATERIALSOURCE]);
     u.src[3] = source(rs[D3DRS_EMISSIVEMATERIALSOURCE]);
     std::memcpy(u.world, &world, 64);
+    // ex: receives the sun's shadow (1), blended (2).
+    u.ex[0] = (in_world && lit ? 1u : 0u) | (rs[D3DRS_ALPHABLENDENABLE] ? 2u : 0u);
 
     Shader *sh = g->shader(fvf, rs[D3DRS_SHADEMODE] == D3DSHADE_FLAT);
     if (!sh) {
         return;
     }
-    D3D11_MAPPED_SUBRESOURCE m;
-    if (!g->have_u || std::memcmp(&u, &g->last_u, sizeof u) != 0) {
-        if (SUCCEEDED(g->ctx->Map(g->cu, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-            std::memcpy(m.pData, &u, sizeof u);
-            g->ctx->Unmap(g->cu, 0);
-            g->last_u = u;
-            g->have_u = true;
-        }
-    }
-    if (ln != g->last_ln || std::memcmp(lc, g->last_l, ln * sizeof(LightC)) != 0) {
-        if (SUCCEEDED(g->ctx->Map(g->cl, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-            std::memcpy(m.pData, lc, ln * sizeof(LightC));
-            g->ctx->Unmap(g->cl, 0);
-            std::memcpy(g->last_l, lc, ln * sizeof(LightC));
-            g->last_ln = ln;
-        }
-    }
-
     bool zon = rs[D3DRS_ZENABLE] != 0;
     DWORD bop = rs[D3DRS_BLENDOP] ? rs[D3DRS_BLENDOP] : 1;
     ID3D11BlendState *bs = g->blend((rs[D3DRS_ALPHABLENDENABLE] ? 1u : 0u) | (rs[D3DRS_SRCBLEND] & 15) << 1 | (rs[D3DRS_DESTBLEND] & 15) << 5 |
@@ -963,65 +1389,44 @@ void Device::draw(D3DPRIMITIVETYPE type, UINT count, const Source &src) {
     DWORD bias = rs[D3DRS_ZBIAS] > 16 ? 16 : rs[D3DRS_ZBIAS];
     ID3D11RasterizerState *rsx = g->raster((rs[D3DRS_CULLMODE] & 3) | (rs[D3DRS_FILLMODE] == D3DFILL_WIREFRAME ? 4u : 0u) | (bias & 31) << 3);
 
-    auto &b = g->bound;
-    ID3D11DeviceContext *c = g->ctx;
-    if (!b.targets) {
-        g->bind_common();
+
+    // Recorded.
+    Cmd c = {};
+    c.indexed = indexed;
+    c.sh = sh;
+    c.bs = bs;
+    c.ds = ds;
+    c.rsx = rsx;
+    std::memcpy(c.smp, smp, sizeof smp);
+    std::memcpy(c.srv, srv, sizeof srv);
+    c.topo = topo;
+    c.vb = vb;
+    c.stride = stride;
+    c.voff = voff;
+    c.ib = ib;
+    c.ifmt = ifmt;
+    c.ioff = ioff;
+    c.cnt = cnt;
+    c.first = first;
+    c.base = base;
+    c.vp = vp;
+    if (g->us.empty() || std::memcmp(&g->us.back(), &u, sizeof u) != 0) {
+        g->us.push_back(u);
     }
-    if (b.vs != sh->vs) {
-        c->VSSetShader(sh->vs, nullptr, 0);
-        b.vs = sh->vs;
-    }
-    if (b.ps != sh->ps) {
-        c->PSSetShader(sh->ps, nullptr, 0);
-        b.ps = sh->ps;
-    }
-    if (b.layout != sh->layout) {
-        c->IASetInputLayout(sh->layout);
-        b.layout = sh->layout;
-    }
-    if (b.blend != bs) {
-        float k[4] = {0, 0, 0, 0};
-        c->OMSetBlendState(bs, k, 0xFFFFFFFF);
-        b.blend = bs;
-    }
-    if (b.depth != ds) {
-        c->OMSetDepthStencilState(ds, 0);
-        b.depth = ds;
-    }
-    if (b.raster != rsx) {
-        c->RSSetState(rsx);
-        b.raster = rsx;
-    }
-    if (std::memcmp(b.smp, smp, sizeof smp) != 0) {
-        c->PSSetSamplers(0, 4, smp);
-        std::memcpy(b.smp, smp, sizeof smp);
-    }
-    if (std::memcmp(b.srv, srv, sizeof srv) != 0) {
-        c->PSSetShaderResources(0, 4, srv);
-        std::memcpy(b.srv, srv, sizeof srv);
-    }
-    if (b.topo != topo) {
-        c->IASetPrimitiveTopology(topo);
-        b.topo = topo;
-    }
-    if (b.vb != vb || b.vstride != stride || b.voff != voff) {
-        c->IASetVertexBuffers(0, 1, &vb, &stride, &voff);
-        b.vb = vb, b.vstride = stride, b.voff = voff;
-    }
-    if (std::memcmp(&b.vp, &vp, sizeof vp) != 0) {
-        c->RSSetViewports(1, &vp);
-        b.vp = vp;
-    }
-    if (indexed) {
-        if (b.ib != ib || b.ifmt != ifmt || b.ioff != ioff) {
-            c->IASetIndexBuffer(ib, ifmt, ioff);
-            b.ib = ib, b.ifmt = ifmt, b.ioff = ioff;
-        }
-        c->DrawIndexed(cnt, first, base);
+    c.u = static_cast<UINT>(g->us.size() - 1);
+    UINT lat = static_cast<UINT>(g->ls.size());
+    if (ln && lat >= g->last_ln && g->last_ln == ln && std::memcmp(&g->ls[lat - ln], lc, ln * sizeof(LightC)) == 0) {
+        c.l = lat - ln;
     } else {
-        c->Draw(cnt, first);
+        c.l = lat;
+        g->ls.insert(g->ls.end(), lc, lc + ln);
+        g->last_ln = ln;
     }
+    c.ln = ln;
+    // Casters: what the world's lit draws write depth with.
+    c.caster = shadows_on && in_world && lit && zon && rs[D3DRS_ZWRITEENABLE] && !fog &&
+               (topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+    g->cmds.push_back(c);
 }
 
 void Device::clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR argb, float z) {
@@ -1042,7 +1447,6 @@ void Device::clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR argb
     float col[4];
     color(argb, col);
     z = z < 0 ? 0 : z > 1 ? 1 : z;
-    bool drawn = false;
     for (DWORD i = 0; i < count; i++) {
         LONG x0 = rects[i].x1 < 0 ? 0 : rects[i].x1, y0 = rects[i].y1 < 0 ? 0 : rects[i].y1;
         LONG x1 = rects[i].x2 > static_cast<LONG>(g->width) ? static_cast<LONG>(g->width) : rects[i].x2;
@@ -1050,49 +1454,242 @@ void Device::clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR argb
         if (x1 <= x0 || y1 <= y0) {
             continue;
         }
-        if (x0 == 0 && y0 == 0 && x1 == static_cast<LONG>(g->width) && y1 == static_cast<LONG>(g->height)) {
-            if (target) {
-                g->ctx->ClearRenderTargetView(g->back_rtv, col);
-            }
-            if (zb || st) {
-                g->ctx->ClearDepthStencilView(g->dsv, (zb ? D3D11_CLEAR_DEPTH : 0) | (st ? D3D11_CLEAR_STENCIL : 0), z, 0);
-            }
+        Cmd c = {};
+        c.clear = true;
+        c.rect = {x0, y0, x1, y1};
+        std::memcpy(c.color, col, sizeof col);
+        c.z = z;
+        c.target = target, c.zbuffer = zb, c.stencil = st;
+        g->cmds.push_back(c);
+    }
+}
+
+void Gpu::clear_rect(const Cmd &c) {
+    const D3D11_RECT &r = c.rect;
+    if (r.left == 0 && r.top == 0 && r.right == static_cast<LONG>(width) && r.bottom == static_cast<LONG>(height)) {
+        if (c.target) {
+            ctx->ClearRenderTargetView(back_rtv, c.color);
+        }
+        if (c.zbuffer || c.stencil) {
+            ctx->ClearDepthStencilView(dsv, (c.zbuffer ? D3D11_CLEAR_DEPTH : 0) | (c.stencil ? D3D11_CLEAR_STENCIL : 0), c.z, 0);
+        }
+        return;
+    }
+    // A part: drawn over with the colour and the depth.
+    if (!c.target && !c.zbuffer) {
+        return;
+    }
+    float k[8] = {c.color[0], c.color[1], c.color[2], c.color[3], c.z, 0, 0, 0};
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(ctx->Map(cc, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+        std::memcpy(m.pData, k, sizeof k);
+        ctx->Unmap(cc, 0);
+    }
+    ctx->VSSetShader(clear_vs, nullptr, 0);
+    ctx->PSSetShader(clear_ps, nullptr, 0);
+    ctx->VSSetConstantBuffers(0, 1, &cc);
+    ctx->PSSetConstantBuffers(0, 1, &cc);
+    ctx->IASetInputLayout(nullptr);
+    ctx->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+    float none[4] = {0, 0, 0, 0};
+    ctx->OMSetBlendState(blend(2 << 1 | 1 << 5 | 1 << 9 | (c.target ? 15u : 0u) << 12), none, 0xFFFFFFFF);
+    ctx->OMSetDepthStencilState(depth_state(c.zbuffer ? (1u | D3DCMP_ALWAYS << 1 | 1u << 5) : 0u), 0);
+    ctx->RSSetState(raster(1));
+    D3D11_VIEWPORT vp = {static_cast<float>(r.left), static_cast<float>(r.top), static_cast<float>(r.right - r.left), static_cast<float>(r.bottom - r.top), 0, 1};
+    ctx->RSSetViewports(1, &vp);
+    ctx->RSSetScissorRects(1, &r);
+    ctx->Draw(3, 0);
+    forget();
+    bind_common();
+}
+
+// A recorded draw's state set (what changed) and the draw.
+void Gpu::issue(const Cmd &cm) {
+    auto &b = bound;
+    ID3D11DeviceContext *c = ctx;
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (b.u != cm.u) {
+        if (SUCCEEDED(c->Map(cu, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            std::memcpy(m.pData, &us[cm.u], sizeof(U));
+            c->Unmap(cu, 0);
+        }
+        b.u = cm.u;
+    }
+    if (cm.ln && (b.l != cm.l || b.ln != cm.ln)) {
+        if (SUCCEEDED(c->Map(cl, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            std::memcpy(m.pData, &ls[cm.l], cm.ln * sizeof(LightC));
+            c->Unmap(cl, 0);
+        }
+        b.l = cm.l, b.ln = cm.ln;
+    }
+    if (b.vs != cm.sh->vs) {
+        c->VSSetShader(cm.sh->vs, nullptr, 0);
+        b.vs = cm.sh->vs;
+    }
+    if (b.ps != cm.sh->ps) {
+        c->PSSetShader(cm.sh->ps, nullptr, 0);
+        b.ps = cm.sh->ps;
+    }
+    if (b.layout != cm.sh->layout) {
+        c->IASetInputLayout(cm.sh->layout);
+        b.layout = cm.sh->layout;
+    }
+    if (b.blend != cm.bs) {
+        float k[4] = {0, 0, 0, 0};
+        c->OMSetBlendState(cm.bs, k, 0xFFFFFFFF);
+        b.blend = cm.bs;
+    }
+    if (b.depth != cm.ds) {
+        c->OMSetDepthStencilState(cm.ds, 0);
+        b.depth = cm.ds;
+    }
+    if (b.raster != cm.rsx) {
+        c->RSSetState(cm.rsx);
+        b.raster = cm.rsx;
+    }
+    if (std::memcmp(b.smp, cm.smp, sizeof cm.smp) != 0) {
+        c->PSSetSamplers(0, 4, cm.smp);
+        std::memcpy(b.smp, cm.smp, sizeof cm.smp);
+    }
+    if (std::memcmp(b.srv, cm.srv, sizeof cm.srv) != 0) {
+        c->PSSetShaderResources(0, 4, cm.srv);
+        std::memcpy(b.srv, cm.srv, sizeof cm.srv);
+    }
+    if (b.topo != cm.topo) {
+        c->IASetPrimitiveTopology(cm.topo);
+        b.topo = cm.topo;
+    }
+    if (b.vb != cm.vb || b.vstride != cm.stride || b.voff != cm.voff) {
+        c->IASetVertexBuffers(0, 1, &cm.vb, &cm.stride, &cm.voff);
+        b.vb = cm.vb, b.vstride = cm.stride, b.voff = cm.voff;
+    }
+    if (std::memcmp(&b.vp, &cm.vp, sizeof cm.vp) != 0) {
+        c->RSSetViewports(1, &cm.vp);
+        b.vp = cm.vp;
+    }
+    if (cm.indexed) {
+        if (b.ib != cm.ib || b.ifmt != cm.ifmt || b.ioff != cm.ioff) {
+            c->IASetIndexBuffer(cm.ib, cm.ifmt, cm.ioff);
+            b.ib = cm.ib, b.ifmt = cm.ifmt, b.ioff = cm.ioff;
+        }
+        c->DrawIndexed(cm.cnt, cm.first, cm.base);
+    } else {
+        c->Draw(cm.cnt, cm.first);
+    }
+}
+
+// The casters drawn into the sun's shadow map: depth only, as the sun sees
+// them; the alpha test's holes kept (leaves).
+void Gpu::shadow_pass() {
+    ID3D11DeviceContext *c = ctx;
+    ID3D11ShaderResourceView *none = nullptr;
+    c->PSSetShaderResources(4, 1, &none);
+    c->OMSetRenderTargets(0, nullptr, smap_dsv);
+    c->ClearDepthStencilView(smap_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
+    D3D11_VIEWPORT vp = {0, 0, static_cast<float>(SHADOW), static_cast<float>(SHADOW), 0, 1};
+    c->RSSetViewports(1, &vp);
+    c->RSSetState(shadow_rs);
+    c->OMSetDepthStencilState(shadow_ds, 0);
+    ID3D11Buffer *bufs[3] = {cu, cl, cs};
+    c->VSSetConstantBuffers(0, 3, bufs);
+    c->PSSetConstantBuffers(0, 3, bufs);
+    forget();
+    auto &b = bound;
+    D3D11_MAPPED_SUBRESOURCE m;
+    for (const Cmd &cm : cmds) {
+        if (!cm.caster || !shadow_shader(cm.sh)) {
             continue;
         }
-        // A part: drawn over with the colour and the depth.
-        if (!target && !zb) {
-            continue;
+        if (b.u != cm.u) {
+            if (SUCCEEDED(c->Map(cu, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+                std::memcpy(m.pData, &us[cm.u], sizeof(U));
+                c->Unmap(cu, 0);
+            }
+            b.u = cm.u;
         }
-        float k[8] = {col[0], col[1], col[2], col[3], z, 0, 0, 0};
+        if (b.vs != cm.sh->svs) {
+            c->VSSetShader(cm.sh->svs, nullptr, 0);
+            b.vs = cm.sh->svs;
+        }
+        if (b.ps != cm.sh->sps) {
+            c->PSSetShader(cm.sh->sps, nullptr, 0);
+            b.ps = cm.sh->sps;
+        }
+        if (b.layout != cm.sh->layout) {
+            c->IASetInputLayout(cm.sh->layout);
+            b.layout = cm.sh->layout;
+        }
+        if (b.smp[0] != cm.smp[0]) {
+            c->PSSetSamplers(0, 1, &cm.smp[0]);
+            b.smp[0] = cm.smp[0];
+        }
+        if (b.srv[0] != cm.srv[0]) {
+            c->PSSetShaderResources(0, 1, &cm.srv[0]);
+            b.srv[0] = cm.srv[0];
+        }
+        if (b.topo != cm.topo) {
+            c->IASetPrimitiveTopology(cm.topo);
+            b.topo = cm.topo;
+        }
+        if (b.vb != cm.vb || b.vstride != cm.stride || b.voff != cm.voff) {
+            c->IASetVertexBuffers(0, 1, &cm.vb, &cm.stride, &cm.voff);
+            b.vb = cm.vb, b.vstride = cm.stride, b.voff = cm.voff;
+        }
+        if (cm.indexed) {
+            if (b.ib != cm.ib || b.ifmt != cm.ifmt || b.ioff != cm.ioff) {
+                c->IASetIndexBuffer(cm.ib, cm.ifmt, cm.ioff);
+                b.ib = cm.ib, b.ifmt = cm.ifmt, b.ioff = cm.ioff;
+            }
+            c->DrawIndexed(cm.cnt, cm.first, cm.base);
+        } else {
+            c->Draw(cm.cnt, cm.first);
+        }
+    }
+    forget();
+}
+
+void Gpu::submit() {
+    if (!cmds.empty()) {
+        bool casters = false;
+        for (const Cmd &c : cmds) {
+            casters |= c.caster;
+        }
+        S sc = {};
+        float depth = 1;
+        if (shadows_on && casters && light_space(world, sc.light, depth)) {
+            sc.params[0] = 1.0f / SHADOW;
+            sc.params[1] = 4.0f / depth;
+            sc.params[2] = strength;
+            sc.on[0] = 1;
+        }
         D3D11_MAPPED_SUBRESOURCE m;
-        if (SUCCEEDED(g->ctx->Map(g->cc, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
-            std::memcpy(m.pData, k, sizeof k);
-            g->ctx->Unmap(g->cc, 0);
+        if (SUCCEEDED(ctx->Map(cs, 0, D3D11_MAP_WRITE_DISCARD, 0, &m))) {
+            std::memcpy(m.pData, &sc, sizeof sc);
+            ctx->Unmap(cs, 0);
         }
-        ID3D11DeviceContext *c = g->ctx;
-        c->VSSetShader(g->clear_vs, nullptr, 0);
-        c->PSSetShader(g->clear_ps, nullptr, 0);
-        c->VSSetConstantBuffers(0, 1, &g->cc);
-        c->PSSetConstantBuffers(0, 1, &g->cc);
-        c->IASetInputLayout(nullptr);
-        c->IASetPrimitiveTopology(D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-        float none[4] = {0, 0, 0, 0};
-        c->OMSetBlendState(g->blend(2 << 1 | 1 << 5 | 1 << 9 | (target ? 15u : 0u) << 12), none, 0xFFFFFFFF);
-        c->OMSetDepthStencilState(g->depth_state(zb ? (1u | D3DCMP_ALWAYS << 1 | 1u << 5) : 0u), 0);
-        c->RSSetState(g->raster(1));
-        D3D11_VIEWPORT vp = {static_cast<float>(x0), static_cast<float>(y0), static_cast<float>(x1 - x0), static_cast<float>(y1 - y0), 0, 1};
-        c->RSSetViewports(1, &vp);
-        D3D11_RECT r = {x0, y0, x1, y1};
-        c->RSSetScissorRects(1, &r);
-        c->Draw(3, 0);
-        drawn = true;
+        if (sc.on[0]) {
+            shadow_pass();
+        }
+        forget();
+        bind_common();
+        for (const Cmd &c : cmds) {
+            if (c.clear) {
+                clear_rect(c);
+            } else {
+                issue(c);
+            }
+        }
     }
-    if (drawn) {
-        g->forget();
-        g->bind_common();
-        g->have_u = false;
-        g->last_ln = ~0u;
+    for (IUnknown *k : keep) {
+        k->Release();
     }
+    keep.clear();
+    cmds.clear();
+    us.clear();
+    ls.clear();
+    last_ln = 0;
+    world = World();
+    batch++;
 }
 
 void Device::present() {
@@ -1100,6 +1697,7 @@ void Device::present() {
     if (!g) {
         return;
     }
+    g->submit();
     ID3D11DeviceContext *c = g->ctx;
     if (g->window_targets()) {
         c->OMSetRenderTargets(1, &g->window_rtv, nullptr);
@@ -1129,6 +1727,7 @@ void Device::present() {
 
 void Device::resize(UINT w, UINT h) {
     if (gpu) {
+        gpu->submit();
         gpu->targets(w, h);
         gpu->bind_common();
     }
