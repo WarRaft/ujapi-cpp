@@ -25,7 +25,8 @@ to exit and returns the game's exit code. The DLL writes what it changed
 to `ujapi.log`, next to itself.
 
 Settings are in `ujapi.ini` next to `ujapi.dll` (optional; a setting
-missing or not understood is its default):
+missing or not understood is its default). The release has it with the
+defaults (the repository's `ujapi.ini`):
 
 ```ini
 [graphics]
@@ -57,8 +58,8 @@ Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
   on macOS, `brew install mingw-w64`). Output: `build/ujapi.exe` and
   `build/ujapi.dll`.
 - Windows: `cmake -B build -A Win32 && cmake --build build --config Release`.
-- A release: `./release.sh` builds and publishes `ujapi.exe` and
-  `ujapi.dll` on GitHub as the next version (`v0.0.N`), tagged on the
+- A release: `./release.sh` builds and publishes `ujapi.exe`,
+  `ujapi.dll` and `ujapi.ini` on GitHub as the next version (`v0.0.N`), tagged on the
   pushed HEAD.
 - Vulkan's shaders are SPIR-V made from the same HLSL as Direct3D 11's:
   after changing `src/d3d11/hlsl.cpp`, `tools/spirv.sh` makes

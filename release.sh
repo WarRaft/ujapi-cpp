@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Builds ujapi.exe and ujapi.dll (build.sh) and publishes them as a GitHub
+# Builds ujapi.exe and ujapi.dll (build.sh) and publishes them, with
+# ujapi.ini (the defaults), as a GitHub
 # release of the next version (v0.0.N after the last tag; v0.0.1 first),
 # tagged on HEAD (which must be pushed and clean).
 set -euo pipefail
@@ -22,4 +23,4 @@ fi
 ./build.sh
 git tag "$TAG"
 git push -q origin "$TAG"
-gh release create "$TAG" build/ujapi.exe build/ujapi.dll --title "$TAG" --generate-notes
+gh release create "$TAG" build/ujapi.exe build/ujapi.dll ujapi.ini --title "$TAG" --generate-notes
