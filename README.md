@@ -7,9 +7,9 @@ into it, and the DLL hooks the game's functions.
 - **Done:** paths in any language (maps and folders with Cyrillic names),
   chat in any language, any character drawn (the game's other fonts, then
   the system's, color emoji too), the game's Direct3D 8 drawn by Direct3D
-  11, the sun's shadows (wc3-run's).
-- **Planned:** wc3-run's other effects (water reflections, ambient
-  occlusion, contact shadows); Vulkan as another renderer.
+  11, the sun's shadows and reflections on the water (wc3-run's).
+- **Planned:** wc3-run's other effects (ambient occlusion, contact
+  shadows); Vulkan as another renderer.
 
 Only 1.26a (Game.dll 1.26.0.6401): the launcher refuses any other
 version, and the DLL checks the game's bytes before patching them.
@@ -38,6 +38,8 @@ renderer=d3d11
 shadows=1
 ; How much of the sun a shadow takes, 0 to 1.
 shadow_strength=0.5
+; With d3d11: reflections on the game's water (1) or none (0).
+reflections=1
 ```
 
 Both files are 32-bit, like the game. The MinGW build links its runtime
@@ -71,6 +73,9 @@ Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
 | … the fixed-function pipeline as HLSL (and the shadows' part) | `src/d3d11/ffp.cpp` |
 | The sun's shadows: the shadow map, its casters, the game's own taken out | `src/d3d11/gpu.cpp` |
 | The game's own unit shadows off; models culled with their shadows | `src/hook/render.cpp` |
+| Reflections on the water: the depth from the camera, the waves | `src/d3d11/gpu.cpp` |
+| … their shader (`ps_water`) | `src/d3d11/ffp.cpp` |
+| Which stage of the world a draw is (the water's) | `src/hook/stages.cpp` |
 | Hooking the IAT, patching code (probes, detours), the log | `src/hook/patch.cpp` |
 | The test in a Windows VM | `tests/windows/` |
 
@@ -286,6 +291,32 @@ wc3-run's (its `gpu.rs` and `game/view.rs`), with `renderer=d3d11` and
   trees beside the picture still shadow the ground in it. The camera is
   each player's own: nothing of the game's state changes.
 
+### Reflections on the water (`src/d3d11/gpu.cpp`, `ffp.cpp`, `src/hook/stages.cpp`)
+
+wc3-run's, with `renderer=d3d11` and `reflections=1`.
+
+- **Which draws are the water:** the world's draw of a stage (Game.dll
+  +0x395620) is hooked, and the scene's two lists of models (opaque,
+  translucent: what each stage put in them) are followed as the scene
+  draws them (probes in its loops, +0x50b242, +0x50b404; emptied at
+  +0x50b588), so each draw knows its stage (RenderEdge found these). The
+  water: the water stage's draws that are blended (their alpha over
+  what's there) and write no depth.
+- **What it mirrors:** the game's water is drawn as the game draws it,
+  and over it what it mirrors, found on the screen: from the water along
+  the reflected ray, steps growing, the first place behind what was drawn
+  there. The depth is the frame's casters drawn again from the camera
+  (half size) before the picture; the colours are the last frame with
+  water (copied at its end: one frame late, unseen). A hit is no further
+  behind what was drawn than a thing's thickness (else the ray passed
+  behind it and goes on). Faded at the picture's edges and far along the
+  ray.
+- **Ripples:** a seamless 512-unit tile of sharp waves made once (its
+  slopes, mipmapped), two layers of it moving apart bend the ray; Fresnel
+  says how much is mirrored.
+- The game's camera looks down at 56 degrees: the water mirrors only
+  what's tall and near its edge; a low camera (cinematics) shows more.
+
 ## Testing
 
 `tests/windows/run.sh [ujapi|plain]` tests in a Windows VM over SSH (host
@@ -294,7 +325,8 @@ It copies the build to `C:\Games\ujapi` and starts the game in the
 desktop session (`start.ps1`, a scheduled task), with a map at
 `Maps\Тест\Карта.w3m`. After the map loads, it types `text.txt` into the
 chat (`type.exe`: `SendInput` with `KEYEVENTF_UNICODE`, which is how a
-keyboard in any layout types). Screenshots go to `build/shot-*.png`, the
+keyboard in any layout types). `MAP=` picks another map (Maps\Melee's,
+or a path under Maps; its extension kept). Screenshots go to `build/shot-*.png`, the
 log to `build/ujapi.log`. `start.ps1 menu` starts the game to the menu.
 
 Checked (2026-12-05, Windows 11, code page 1252, which has no Cyrillic):
@@ -306,6 +338,10 @@ Checked (2026-12-05, Windows 11, code page 1252, which has no Cyrillic):
 - `ujapi` with `renderer=d3d11` (Parallels' Direct3D 11, feature level
   11.0): the map, the menu and its scene look as with the game's own
   Direct3D 8 (`renderer=native`), the minimap too.
+- `MAP='Test\WildForestReflect.w3x' run.sh` (wc3-run's map with water at
+  the start, copied to `Maps\Test`): the shore's rocks, a tree and the
+  ship are mirrored in the water, the ripples bend them; with
+  `reflections=0` the water is the game's.
 - `ujapi` with shadows: units, the gold mine, trees and buildings cast
   the sun's shadows; the units' round shadows and the game's own tree
   shadows are gone; the registry's `unitshadows` is still 1.

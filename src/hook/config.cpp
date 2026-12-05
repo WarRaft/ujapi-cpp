@@ -53,6 +53,12 @@ const Config &config() {
     } else if (sh == L"1") {
         c.shadows = true;
     }
+    std::wstring rf = text(ini, L"reflections");
+    if (rf == L"0") {
+        c.reflections = false;
+    } else if (rf == L"1") {
+        c.reflections = true;
+    }
     std::wstring st = text(ini, L"shadow_strength");
     if (!st.empty()) {
         wchar_t *end = nullptr;
@@ -61,7 +67,8 @@ const Config &config() {
             c.shadow_strength = static_cast<float>(v);
         }
     }
-    log("config: renderer=%s shadows=%d shadow_strength=%.2f", name(c.renderer), c.shadows ? 1 : 0, c.shadow_strength);
+    log("config: renderer=%s shadows=%d shadow_strength=%.2f reflections=%d", name(c.renderer), c.shadows ? 1 : 0, c.shadow_strength,
+        c.reflections ? 1 : 0);
     return c;
 }
 

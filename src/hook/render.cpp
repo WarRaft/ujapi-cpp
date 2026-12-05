@@ -18,6 +18,7 @@
 #include "config.h"
 #include "hook.h"
 #include "patch.h"
+#include "stages.h"
 
 #include <cmath>
 #include <cstring>
@@ -34,6 +35,7 @@ IDirect3D8 *WINAPI create8(UINT sdk) {
         return d;
     }
     d11::set_shadows(false, 0);
+    d11::set_reflections(false);
     log("render: the game's own Direct3D 8");
     return system_create8 ? system_create8(sdk) : nullptr;
 }
@@ -205,6 +207,11 @@ void renderer(HMODULE game) {
     if (!import(game, "KERNEL32.dll", "GetProcAddress", reinterpret_cast<void *>(get_proc_address))) {
         log("render: Game.dll's GetProcAddress not found");
         return;
+    }
+    // Reflections: over the draws of the water's stage.
+    if (c.reflections && stages(game)) {
+        d11::set_reflections(true);
+        log("render: reflections on the water");
     }
     d11::set_shadows(c.shadows, c.shadow_strength);
     if (!c.shadows) {

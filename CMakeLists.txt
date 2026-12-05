@@ -34,6 +34,7 @@ add_library(ujapi_dll SHARED
     src/hook/sysfont.cpp
     src/hook/config.cpp
     src/hook/render.cpp
+    src/hook/stages.cpp
     src/d3d11/direct3d.cpp
     src/d3d11/device.cpp
     src/d3d11/resources.cpp

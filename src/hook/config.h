@@ -22,6 +22,8 @@ struct Config {
     bool shadows = true;
     // shadow_strength= how much of the sun a shadow takes, 0 to 1 (0.5).
     float shadow_strength = 0.5f;
+    // reflections=1|0 (1): reflections on the game's water (d3d11).
+    bool reflections = true;
 };
 
 const Config &config();

@@ -343,6 +343,8 @@ ID3D11ShaderResourceView *gpu_texture(Gpu *g, Texture *t);
 // Shadows of our own (the sun's, gpu.cpp): on (the game's units' round
 // ones then off), and how much of the sun a shadow takes (0 to 1).
 void set_shadows(bool on, float strength);
+// Reflections on the game's water (its stage known: src/hook/stages.cpp).
+void set_reflections(bool on);
 bool shadows();
 // Which way our shadows fall (the last frame's sun, its light's way in the
 // world); false: we draw none.

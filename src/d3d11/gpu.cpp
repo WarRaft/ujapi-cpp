@@ -24,8 +24,13 @@
 //   units' round ones off (its option, render.cpp), the rest (buildings',
 //   trees', the map's .shd) taken out of its fog of war's textures, which
 //   hold both.
+// - Water reflections (wc3-run's; ujapi.ini's reflections=0: none): the
+//   draws of the game's water stage (src/hook/stages.cpp) mirror what's
+//   around (ffp.cpp's ps_water): the casters' depth from the camera (half
+//   size) drawn before the picture, the last picture with water kept.
 #include "d3d8.h"
 #include "../hook/patch.h"
+#include "../hook/stages.h"
 
 #include <d3dcommon.h>
 
@@ -71,6 +76,9 @@ struct Shader {
     ID3D11VertexShader *svs = nullptr;
     ID3D11PixelShader *sps = nullptr;
     bool stried = false;
+    // The water's (its reflections).
+    ID3D11PixelShader *wps = nullptr;
+    bool wtried = false;
 };
 
 const UINT VRING = 32u << 20, IRING = 8u << 20;
@@ -85,6 +93,7 @@ struct Cmd {
     bool clear;
     bool indexed;
     bool caster;
+    bool water;
     Shader *sh;
     ID3D11BlendState *bs;
     ID3D11DepthStencilState *ds;
@@ -120,6 +129,75 @@ struct World {
 
 bool shadows_on = false;
 float strength = 0.5f;
+bool reflections_on = false;
+
+// The ripples on the water (wc3-run's waves_texture): one tile of 512 world
+// units, its slopes (red, green: x, y; 0.5 flat) and height (blue). Sharp
+// waves (exp(sin - 1): narrow crests, wide troughs), each pushing the next
+// (still seamless: the push is the waves'). The shader takes two layers of
+// it, scaled and moving apart.
+const int WAVES = 256;
+const float WAVES_TILE = 512.0f;
+
+std::vector<std::vector<uint8_t>> waves_levels() {
+    const float TAU = 6.2831853f;
+    const float ks[14][2] = {{6, 1}, {-2, 5}, {4, -5}, {-7, -3}, {3, 8}, {9, -2}, {-5, 9}, {11, 5}, {-12, 4}, {7, -13}, {15, 9}, {-4, -18}, {21, -6}, {-17, 19}};
+    auto height = [&](float x, float y) {
+        float px = x, py = y, h = 0, total = 0, weight = 1;
+        for (int i = 0; i < 14; i++) {
+            float kx = ks[i][0], ky = ks[i][1];
+            float a = TAU * (kx * px + ky * py) + i * 1.7f;
+            float wv = std::exp(std::sin(a) - 1);
+            float dx = wv * std::cos(a);
+            h += wv * weight;
+            total += weight;
+            float len = std::sqrt(kx * kx + ky * ky);
+            px -= kx / len * dx * weight * 0.012f;
+            py -= ky / len * dx * weight * 0.012f;
+            weight *= 0.82f;
+        }
+        return h / total;
+    };
+    const int n = WAVES;
+    std::vector<float> hs(n * n);
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            hs[y * n + x] = height(static_cast<float>(x) / n, static_cast<float>(y) / n);
+        }
+    }
+    // Slopes of a surface whose waves rise 6 units, per world unit.
+    const float rise = 6, unit = WAVES_TILE / n;
+    auto byte = [](float v) { return static_cast<uint8_t>(std::lround((v < 0 ? 0 : v > 1 ? 1 : v) * 255)); };
+    std::vector<std::vector<uint8_t>> levels(1, std::vector<uint8_t>(n * n * 4));
+    for (int y = 0; y < n; y++) {
+        for (int x = 0; x < n; x++) {
+            auto at = [&](int dx, int dy) { return hs[((y + dy + n) % n) * n + (x + dx + n) % n]; };
+            float sx = (at(1, 0) - at(-1, 0)) * rise / (2 * unit);
+            float sy = (at(0, 1) - at(0, -1)) * rise / (2 * unit);
+            uint8_t *o = &levels[0][(y * n + x) * 4];
+            o[0] = byte(sx * 0.5f + 0.5f);
+            o[1] = byte(sy * 0.5f + 0.5f);
+            o[2] = byte(hs[y * n + x]);
+            o[3] = 255;
+        }
+    }
+    // The next level: each texel four's average.
+    for (int side = n; side > 1; side /= 2) {
+        std::vector<uint8_t> d = levels.back();
+        int half = side / 2;
+        std::vector<uint8_t> next(half * half * 4);
+        for (int y = 0; y < half; y++) {
+            for (int x = 0; x < half; x++) {
+                for (int c = 0; c < 4; c++) {
+                    auto p = [&](int dx, int dy) { return static_cast<unsigned>(d[((2 * y + dy) * side + 2 * x + dx) * 4 + c]); };
+                    next[(y * half + x) * 4 + c] = static_cast<uint8_t>((p(0, 0) + p(1, 0) + p(0, 1) + p(1, 1) + 2) / 4);
+                }
+            }
+        }
+        levels.push_back(std::move(next));
+    }
+    return levels;
+}
 // The sun the last frame drew by.
 bool last_sun_set = false;
 float last_sun[3];
@@ -352,7 +430,17 @@ struct Gpu {
     UINT width = 0, height = 0;
     ID3D11Buffer *vring = nullptr, *iring = nullptr;
     UINT vat = VRING, iat = IRING;
-    ID3D11Buffer *cu = nullptr, *cl = nullptr, *cc = nullptr, *cs = nullptr;
+    ID3D11Buffer *cu = nullptr, *cl = nullptr, *cc = nullptr, *cs = nullptr, *cs_camera = nullptr;
+    // The water's reflections: the last picture with water, the casters'
+    // depth from the camera (half size), the waves.
+    ID3D11Texture2D *scene = nullptr;
+    ID3D11ShaderResourceView *scene_srv = nullptr;
+    ID3D11Texture2D *dhalf = nullptr;
+    ID3D11DepthStencilView *dhalf_dsv = nullptr;
+    ID3D11ShaderResourceView *dhalf_srv = nullptr;
+    UINT dhalf_w = 1, dhalf_h = 1;
+    ID3D11ShaderResourceView *waves = nullptr;
+    ID3D11SamplerState *wsamp = nullptr;
     // The sun's shadow map.
     ID3D11Texture2D *smap = nullptr;
     ID3D11DepthStencilView *smap_dsv = nullptr;
@@ -425,7 +513,9 @@ struct Gpu {
     }
     // The batch drawn: the shadow map, then the picture.
     void submit();
-    void shadow_pass();
+    // The casters' depth into `dsv` (w by h), as `consts` (cbuffer S) says.
+    void depth_pass(ID3D11DepthStencilView *dsv, UINT w, UINT h, ID3D11Buffer *consts);
+    bool water_shader(Shader *s);
     void issue(const Cmd &c);
     void clear_rect(const Cmd &c);
     bool shadow_shader(Shader *s);
@@ -452,6 +542,11 @@ bool Gpu::targets(UINT w, UINT h) {
     release(back);
     release(dsv);
     release(depth);
+    release(scene_srv);
+    release(scene);
+    release(dhalf_srv);
+    release(dhalf_dsv);
+    release(dhalf);
     width = w;
     height = h;
     D3D11_TEXTURE2D_DESC t = {};
@@ -474,6 +569,33 @@ bool Gpu::targets(UINT w, UINT h) {
         log("d3d11: the depth buffer %ux%u not made", w, h);
         return false;
     }
+    // The water's: the last picture with water (as big; 1 by 1 without
+    // reflections), the casters' depth from the camera (half).
+    t.Width = reflections_on ? w : 1;
+    t.Height = reflections_on ? h : 1;
+    t.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    dhalf_w = reflections_on ? std::max(w / 2, 1u) : 1;
+    dhalf_h = reflections_on ? std::max(h / 2, 1u) : 1;
+    D3D11_TEXTURE2D_DESC td = t;
+    td.Width = dhalf_w;
+    td.Height = dhalf_h;
+    td.Format = DXGI_FORMAT_R32_TYPELESS;
+    td.BindFlags = D3D11_BIND_DEPTH_STENCIL | D3D11_BIND_SHADER_RESOURCE;
+    D3D11_DEPTH_STENCIL_VIEW_DESC dv = {};
+    dv.Format = DXGI_FORMAT_D32_FLOAT;
+    dv.ViewDimension = D3D11_DSV_DIMENSION_TEXTURE2D;
+    D3D11_SHADER_RESOURCE_VIEW_DESC sv = {};
+    sv.Format = DXGI_FORMAT_R32_FLOAT;
+    sv.ViewDimension = D3D11_SRV_DIMENSION_TEXTURE2D;
+    sv.Texture2D.MipLevels = 1;
+    if (FAILED(dev->CreateTexture2D(&t, nullptr, &scene)) || FAILED(dev->CreateShaderResourceView(scene, nullptr, &scene_srv)) ||
+        FAILED(dev->CreateTexture2D(&td, nullptr, &dhalf)) || FAILED(dev->CreateDepthStencilView(dhalf, &dv, &dhalf_dsv)) ||
+        FAILED(dev->CreateShaderResourceView(dhalf, &sv, &dhalf_srv))) {
+        log("d3d11: the reflections' textures not made");
+        return false;
+    }
+    ctx->ClearDepthStencilView(dhalf_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
     float black[4] = {0, 0, 0, 1};
     ctx->ClearRenderTargetView(back_rtv, black);
     ctx->ClearDepthStencilView(dsv, D3D11_CLEAR_DEPTH | D3D11_CLEAR_STENCIL, 1.0f, 0);
@@ -756,6 +878,20 @@ bool Gpu::shadow_shader(Shader *s) {
     return true;
 }
 
+// The water's pixel shader of a vertex format.
+bool Gpu::water_shader(Shader *s) {
+    if (s->wtried) {
+        return s->wps != nullptr;
+    }
+    s->wtried = true;
+    ID3DBlob *p = compile(ffp_source(s->fvf, false), "ps_water", "ps_4_0");
+    if (p) {
+        dev->CreatePixelShader(p->GetBufferPointer(), p->GetBufferSize(), nullptr, &s->wps);
+        p->Release();
+    }
+    return s->wps != nullptr;
+}
+
 void Gpu::bind_common() {
     ID3D11Buffer *b[3] = {cu, cl, cs};
     ctx->VSSetConstantBuffers(0, 3, b);
@@ -763,8 +899,10 @@ void Gpu::bind_common() {
     ctx->OMSetRenderTargets(1, &back_rtv, dsv);
     D3D11_RECT r = {0, 0, static_cast<LONG>(width), static_cast<LONG>(height)};
     ctx->RSSetScissorRects(1, &r);
-    ctx->PSSetShaderResources(4, 1, &smap_srv);
-    ctx->PSSetSamplers(4, 1, &scmp);
+    ID3D11ShaderResourceView *srv[4] = {smap_srv, scene_srv, dhalf_srv, waves};
+    ctx->PSSetShaderResources(4, 4, srv);
+    ID3D11SamplerState *smp[4] = {scmp, linear, linear, wsamp};
+    ctx->PSSetSamplers(4, 4, smp);
 }
 
 Gpu *gpu_create(Device *d, ID3D11Device *dev, ID3D11DeviceContext *ctx) {
@@ -801,7 +939,36 @@ Gpu *gpu_create(Device *d, ID3D11Device *dev, ID3D11DeviceContext *ctx) {
     auto buffer = [&](UINT size, UINT bind, ID3D11Buffer *&out) { return g->make_buffer(size, bind, out); };
     bool ok = buffer(VRING, D3D11_BIND_VERTEX_BUFFER, g->vring) && buffer(IRING, D3D11_BIND_INDEX_BUFFER, g->iring) &&
               buffer(sizeof(U), D3D11_BIND_CONSTANT_BUFFER, g->cu) && buffer(sizeof(LightC) * 8, D3D11_BIND_CONSTANT_BUFFER, g->cl) &&
-              buffer(32, D3D11_BIND_CONSTANT_BUFFER, g->cc) && buffer(sizeof(S), D3D11_BIND_CONSTANT_BUFFER, g->cs);
+              buffer(32, D3D11_BIND_CONSTANT_BUFFER, g->cc) && buffer(sizeof(S), D3D11_BIND_CONSTANT_BUFFER, g->cs) &&
+              buffer(sizeof(S), D3D11_BIND_CONSTANT_BUFFER, g->cs_camera);
+    // The waves (their mipmaps), repeated.
+    {
+        std::vector<std::vector<uint8_t>> lv = waves_levels();
+        D3D11_TEXTURE2D_DESC t = {};
+        t.Width = t.Height = WAVES;
+        t.MipLevels = static_cast<UINT>(lv.size());
+        t.ArraySize = 1;
+        t.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        t.SampleDesc.Count = 1;
+        t.Usage = D3D11_USAGE_IMMUTABLE;
+        t.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+        std::vector<D3D11_SUBRESOURCE_DATA> init;
+        UINT side = WAVES;
+        for (auto &l : lv) {
+            init.push_back({l.data(), side * 4, 0});
+            side = side > 1 ? side / 2 : 1;
+        }
+        ID3D11Texture2D *wt = nullptr;
+        ok = ok && SUCCEEDED(dev->CreateTexture2D(&t, init.data(), &wt)) && SUCCEEDED(dev->CreateShaderResourceView(wt, nullptr, &g->waves));
+        release(wt);
+        D3D11_SAMPLER_DESC sd = {};
+        sd.Filter = D3D11_FILTER_ANISOTROPIC;
+        sd.MaxAnisotropy = 8;
+        sd.AddressU = sd.AddressV = sd.AddressW = D3D11_TEXTURE_ADDRESS_WRAP;
+        sd.ComparisonFunc = D3D11_COMPARISON_NEVER;
+        sd.MaxLOD = FLT_MAX;
+        ok = ok && SUCCEEDED(dev->CreateSamplerState(&sd, &g->wsamp));
+    }
     // The sun's shadow map (1 by 1 without our shadows: bound all the same).
     {
         D3D11_TEXTURE2D_DESC t = {};
@@ -901,6 +1068,7 @@ void gpu_destroy(Gpu *g) {
         release(s.second.layout);
         release(s.second.svs);
         release(s.second.sps);
+        release(s.second.wps);
     }
     for (auto &b : g->blends) {
         release(b.second);
@@ -924,6 +1092,14 @@ void gpu_destroy(Gpu *g) {
     release(g->cl);
     release(g->cc);
     release(g->cs);
+    release(g->cs_camera);
+    release(g->scene_srv);
+    release(g->scene);
+    release(g->dhalf_srv);
+    release(g->dhalf_dsv);
+    release(g->dhalf);
+    release(g->waves);
+    release(g->wsamp);
     release(g->smap_srv);
     release(g->smap_dsv);
     release(g->smap);
@@ -999,6 +1175,10 @@ ID3D11ShaderResourceView *gpu_texture(Gpu *g, Texture *t) {
     t->dirty = false;
     g->use(t);
     return t->view;
+}
+
+void set_reflections(bool on) {
+    reflections_on = on;
 }
 
 void set_shadows(bool on, float s) {
@@ -1374,14 +1554,27 @@ void Device::draw(D3DPRIMITIVETYPE type, UINT count, const Source &src) {
     u.src[2] = source(rs[D3DRS_AMBIENTMATERIALSOURCE]);
     u.src[3] = source(rs[D3DRS_EMISSIVEMATERIALSOURCE]);
     std::memcpy(u.world, &world, 64);
-    // ex: receives the sun's shadow (1), blended (2).
-    u.ex[0] = (in_world && lit ? 1u : 0u) | (rs[D3DRS_ALPHABLENDENABLE] ? 2u : 0u);
+    bool zon = rs[D3DRS_ZENABLE] != 0;
+    bool zwrite = zon && rs[D3DRS_ZWRITEENABLE];
+    // The game's water: reflections over it, blended as the game's water
+    // is (its alpha over what's there), no depth written.
+    bool water = reflections_on && in_world && stage() == STAGE_WATER && !zwrite && rs[D3DRS_ALPHABLENDENABLE] &&
+                 rs[D3DRS_SRCBLEND] == D3DBLEND_SRCALPHA && rs[D3DRS_DESTBLEND] == D3DBLEND_INVSRCALPHA;
+    // ex: receives the sun's shadow (1), blended (2), the water's
+    // reflections (4); the time in ms (its ripples); the projection's _33
+    // and _43 (the depth buffer's values to distances).
+    u.ex[0] = (in_world && lit ? 1u : 0u) | (rs[D3DRS_ALPHABLENDENABLE] ? 2u : 0u) | (water ? 4u : 0u);
+    if (water) {
+        static DWORD start = GetTickCount();
+        u.ex[1] = GetTickCount() - start;
+        std::memcpy(&u.ex[2], &projection._33, 4);
+        std::memcpy(&u.ex[3], &projection._43, 4);
+    }
 
     Shader *sh = g->shader(fvf, rs[D3DRS_SHADEMODE] == D3DSHADE_FLAT);
-    if (!sh) {
+    if (!sh || (water && !g->water_shader(sh))) {
         return;
     }
-    bool zon = rs[D3DRS_ZENABLE] != 0;
     DWORD bop = rs[D3DRS_BLENDOP] ? rs[D3DRS_BLENDOP] : 1;
     ID3D11BlendState *bs = g->blend((rs[D3DRS_ALPHABLENDENABLE] ? 1u : 0u) | (rs[D3DRS_SRCBLEND] & 15) << 1 | (rs[D3DRS_DESTBLEND] & 15) << 5 |
                                     (bop & 7) << 9 | (rs[D3DRS_COLORWRITEENABLE] & 15) << 12);
@@ -1423,8 +1616,10 @@ void Device::draw(D3DPRIMITIVETYPE type, UINT count, const Source &src) {
         g->last_ln = ln;
     }
     c.ln = ln;
-    // Casters: what the world's lit draws write depth with.
-    c.caster = shadows_on && in_world && lit && zon && rs[D3DRS_ZWRITEENABLE] && !fog &&
+    c.water = water;
+    // Casters (the shadows' and the reflections' depth): what the world's
+    // lit draws write depth with.
+    c.caster = (shadows_on || reflections_on) && in_world && lit && zwrite && !fog &&
                (topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST || topo == D3D11_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
     g->cmds.push_back(c);
 }
@@ -1526,9 +1721,10 @@ void Gpu::issue(const Cmd &cm) {
         c->VSSetShader(cm.sh->vs, nullptr, 0);
         b.vs = cm.sh->vs;
     }
-    if (b.ps != cm.sh->ps) {
-        c->PSSetShader(cm.sh->ps, nullptr, 0);
-        b.ps = cm.sh->ps;
+    ID3D11PixelShader *ps = cm.water ? cm.sh->wps : cm.sh->ps;
+    if (b.ps != ps) {
+        c->PSSetShader(ps, nullptr, 0);
+        b.ps = ps;
     }
     if (b.layout != cm.sh->layout) {
         c->IASetInputLayout(cm.sh->layout);
@@ -1578,19 +1774,20 @@ void Gpu::issue(const Cmd &cm) {
     }
 }
 
-// The casters drawn into the sun's shadow map: depth only, as the sun sees
-// them; the alpha test's holes kept (leaves).
-void Gpu::shadow_pass() {
+// The casters drawn into a depth map: depth only, as the sun (the shadow
+// map) or the camera (the reflections') sees them; the alpha test's holes
+// kept (leaves).
+void Gpu::depth_pass(ID3D11DepthStencilView *target, UINT w, UINT h, ID3D11Buffer *consts) {
     ID3D11DeviceContext *c = ctx;
-    ID3D11ShaderResourceView *none = nullptr;
-    c->PSSetShaderResources(4, 1, &none);
-    c->OMSetRenderTargets(0, nullptr, smap_dsv);
-    c->ClearDepthStencilView(smap_dsv, D3D11_CLEAR_DEPTH, 1.0f, 0);
-    D3D11_VIEWPORT vp = {0, 0, static_cast<float>(SHADOW), static_cast<float>(SHADOW), 0, 1};
+    ID3D11ShaderResourceView *none[4] = {};
+    c->PSSetShaderResources(4, 4, none);
+    c->OMSetRenderTargets(0, nullptr, target);
+    c->ClearDepthStencilView(target, D3D11_CLEAR_DEPTH, 1.0f, 0);
+    D3D11_VIEWPORT vp = {0, 0, static_cast<float>(w), static_cast<float>(h), 0, 1};
     c->RSSetViewports(1, &vp);
     c->RSSetState(shadow_rs);
     c->OMSetDepthStencilState(shadow_ds, 0);
-    ID3D11Buffer *bufs[3] = {cu, cl, cs};
+    ID3D11Buffer *bufs[3] = {cu, cl, consts};
     c->VSSetConstantBuffers(0, 3, bufs);
     c->PSSetConstantBuffers(0, 3, bufs);
     forget();
@@ -1650,9 +1847,21 @@ void Gpu::shadow_pass() {
 
 void Gpu::submit() {
     if (!cmds.empty()) {
-        bool casters = false;
+        bool casters = false, water = false;
         for (const Cmd &c : cmds) {
             casters |= c.caster;
+            water |= c.water;
+        }
+        // The water's reflections: the casters' depth from the camera.
+        if (water && world.camera_set) {
+            S cam = {};
+            std::memcpy(cam.light, world.camera, sizeof cam.light);
+            D3D11_MAPPED_SUBRESOURCE cm;
+            if (SUCCEEDED(ctx->Map(cs_camera, 0, D3D11_MAP_WRITE_DISCARD, 0, &cm))) {
+                std::memcpy(cm.pData, &cam, sizeof cam);
+                ctx->Unmap(cs_camera, 0);
+            }
+            depth_pass(dhalf_dsv, dhalf_w, dhalf_h, cs_camera);
         }
         S sc = {};
         float depth = 1;
@@ -1668,7 +1877,7 @@ void Gpu::submit() {
             ctx->Unmap(cs, 0);
         }
         if (sc.on[0]) {
-            shadow_pass();
+            depth_pass(smap_dsv, SHADOW, SHADOW, cs);
         }
         forget();
         bind_common();
@@ -1678,6 +1887,15 @@ void Gpu::submit() {
             } else {
                 issue(c);
             }
+        }
+        if (water) {
+            // The picture the water's reflections take their colours from,
+            // the next frame.
+            ID3D11ShaderResourceView *none = nullptr;
+            ctx->PSSetShaderResources(5, 1, &none);
+            ctx->CopyResource(scene, back);
+            forget();
+            bind_common();
         }
     }
     for (IUnknown *k : keep) {

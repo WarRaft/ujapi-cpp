@@ -1,12 +1,13 @@
 #!/bin/sh
 # The test in the Windows VM (ssh wc3vm, the game in C:\Games\WC3, see
-# README "Testing"): run.sh [ujapi|plain]. ujapi.exe, ujapi.dll, type.exe
+# README "Testing"): [MAP=<Maps\Melee's map>] run.sh [ujapi|plain]. ujapi.exe, ujapi.dll, type.exe
 # copied to C:\Games\ujapi; the game started with a Cyrillic map
 # (start.ps1); after it loads, text.txt typed into the chat (type.exe);
 # screen shots fetched to build/shot-*.png, ujapi.log to build/.
 set -eu
 cd "$(dirname "$0")/../.."
 MODE=${1:-ujapi}
+MAP=${MAP:-(2)BootyBay.w3m}
 ./build.sh >/dev/null
 cmake --build build --target ujapi_type >/dev/null
 SSH="ssh -n -o BatchMode=yes -o LogLevel=ERROR wc3vm"
@@ -22,7 +23,7 @@ shot() {
     sleep 4
     scp -q -o BatchMode=yes -o LogLevel=ERROR wc3vm:C:/Games/shot.png "build/shot-$MODE-$1.png"
 }
-task ujapistart "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\Games\\ujapi\\start.ps1 $MODE"
+task ujapistart "powershell -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File C:\\Games\\ujapi\\start.ps1 $MODE '$MAP'"
 sleep 40
 shot loaded
 task ujapitype 'C:\Games\ujapi\type.exe 500 C:\Games\ujapi\text.txt'

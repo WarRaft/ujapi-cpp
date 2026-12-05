@@ -151,7 +151,7 @@ float fog_factor(float z) {
 }
 
 // The game's fixed-function pipeline's colour.
-float4 ps(Out i) : SV_Target {
+float4 ffp(Out i) {
     float4 tx[4];
     tx[0] = t0.Sample(s0, i.c0.xy);
     tx[1] = t1.Sample(s1, i.c1.xy);
@@ -206,6 +206,103 @@ float4 ps(Out i) : SV_Target {
         if (!ok) discard;
     }
     return cur;
+}
+
+float4 ps(Out i) : SV_Target {
+    return ffp(i);
+}
+
+// Reflections on the game's water (ex.x & 4, wc3-run's): the game draws it
+// as it does (ffp), and over it what it mirrors, found on the last frame's
+// picture (scene, copied as a batch with water ends) where the depth from
+// the camera (sdepth, half size, this frame's casters) says: from the water
+// along the reflected ray, steps growing, the first place behind what was
+// drawn there. Ripples (the waves' tile, two layers moving apart) bend the
+// ray; Fresnel decides how much.
+Texture2D scene : register(t5);
+SamplerState scene_s : register(s5);
+Texture2D<float> sdepth : register(t6);
+Texture2D wtex : register(t7);
+SamplerState wsamp : register(s7);
+
+// The depth buffer's value as a distance from the eye (D3D's projection:
+// z = _33 + _43 / distance).
+float wdist(float z) {
+    return asfloat(ex.w) / min(z - asfloat(ex.z), -1e-7);
+}
+float wdepth_at(float2 uv) {
+    uint w, h;
+    sdepth.GetDimensions(w, h);
+    int2 size = int2(w, h);
+    return sdepth.Load(int3(clamp(int2(uv * float2(size)), int2(0, 0), size - 1), 0));
+}
+// A point of the world on the picture: its place (0 to 1) and depth.
+float3 wproject(float3 wp) {
+    float4 c = mul(float4(wp, 1.0), wvp);
+    float3 n = c.xyz / c.w;
+    return float3(n.x * 0.5 + 0.5, 0.5 - n.y * 0.5, n.z);
+}
+// What's mirrored from p along r (the world's); .a: how sure (0: nothing
+// found).
+float4 wreflect(float3 p, float3 r) {
+    float step = 8.0;
+    float prev = 0.0;
+    float t = 6.0;
+    [loop] for (int k = 0; k < 24; k++) {
+        float3 q = wproject(p + r * t);
+        if (any(q.xy < 0.0) || any(q.xy > 1.0) || q.z <= 0.0 || q.z >= 1.0) break;
+        float z = wdepth_at(q.xy);
+        if (z < 1.0 && q.z > z) {
+            // Behind it, little enough to be what's seen there (no more than
+            // a thing's thickness: further, the ray passed behind it, and
+            // goes on).
+            if (wdist(q.z) - wdist(z) < min(step, 48.0) + 24.0) {
+                float lo = prev;
+                float hi = t;
+                [unroll] for (int j = 0; j < 4; j++) {
+                    float mid = (lo + hi) * 0.5;
+                    float3 m = wproject(p + r * mid);
+                    if (m.z > wdepth_at(m.xy)) hi = mid; else lo = mid;
+                }
+                float3 h = wproject(p + r * hi);
+                // Faded at the world's edges.
+                float edge = smoothstep(0.0, 0.06, min(min(h.x, 1.0 - h.x), min(h.y, 1.0 - h.y)));
+                float far = 1.0 - smoothstep(0.6, 1.0, float(k) / 24.0);
+                // The picture's place: the world's is the draw's viewport
+                // (above the interface's bar), the depth's all its texture.
+                uint sw, sh;
+                scene.GetDimensions(sw, sh);
+                float2 at = (viewport.xy + h.xy * viewport.zw) / float2(sw, sh);
+                return float4(scene.SampleLevel(scene_s, at, 0.0).rgb, edge * far);
+            }
+        }
+        prev = t;
+        t += step;
+        step *= 1.22;
+    }
+    return float4(0.0, 0.0, 0.0, 0.0);
+}
+float4 ps_water(Out i) : SV_Target {
+    float4 base = ffp(i);
+    float t = float(ex.y) / 1000.0;
+    float2 p = i.wpos.xy;
+    float4 l1 = wtex.SampleLevel(wsamp, p / 512.0 + float2(t * 0.016, t * 0.009), 0.0);
+    float2 pr = float2(0.8 * p.x - 0.6 * p.y, 0.6 * p.x + 0.8 * p.y);
+    float4 l2 = wtex.SampleLevel(wsamp, pr / 290.0 - float2(t * 0.011, -t * 0.021), 0.0);
+    float2 g = ((l1.xy - 0.5) + (l2.xy - 0.5) * 0.6) * 0.5;
+    float3 n = normalize(mul(float4(normalize(float3(-g, 1.0)), 0.0), wv).xyz);
+    float3 pe = mul(float4(i.wpos, 1.0), wv).xyz;
+    float3 v = normalize(-pe);
+    float3 rw = normalize(mul((float3x3)wv, reflect(-v, n)));
+    if (rw.z <= 0.0) return base;
+    float4 hit = wreflect(i.wpos + float3(0.0, 0.0, 1.0), rw);
+    float fres = 0.25 + 0.75 * pow(1.0 - max(dot(n, v), 0.0), 5.0);
+    float k = saturate(fres * hit.a);
+    if (k <= 0.001) return base;
+    // Blended as the game's (its alpha over what's there) with the mirrored
+    // over it: the same picture as the game's, k of it the reflection.
+    float a = 1.0 - (1.0 - k) * (1.0 - base.a);
+    return float4(((1.0 - k) * base.rgb * base.a + k * hit.rgb) / max(a, 1e-4), a);
 }
 )";
 
