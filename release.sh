@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds ujapi.exe and ujapi.dll (build.sh) and publishes them, with
-# ujapi.ini (the defaults), as a GitHub release of the next version (v0.0.N after the last tag; v0.0.1 first),
-# tagged on HEAD (which must be pushed and clean).
+# ujapi.ini (the defaults), as a GitHub release of the next version
+# (v0.0.N after the last tag; v0.0.1 first), tagged on HEAD (which must
+# be pushed and clean).
 set -euo pipefail
 cd "$(dirname "$0")"
 if [ -n "$(git status --porcelain)" ]; then
