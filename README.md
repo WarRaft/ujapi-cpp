@@ -6,8 +6,10 @@ into it, and the DLL hooks the game's functions.
 
 - **Done:** paths in any language (maps and folders with Cyrillic names),
   chat in any language, any character drawn (the game's other fonts, then
-  the system's, color emoji too).
-- **Planned:** shadows, fog.
+  the system's, color emoji too), the game's Direct3D 8 drawn by Direct3D
+  11 (as the game draws it, no effects yet).
+- **Planned:** the sun's shadows on Direct3D 11 (as wc3-run's), then
+  wc3-run's other effects; Vulkan as another renderer.
 
 Only 1.26a (Game.dll 1.26.0.6401): the launcher refuses any other
 version, and the DLL checks the game's bytes before patching them.
@@ -22,6 +24,17 @@ ujapi.exe "C:\Games\Warcraft III" -window -loadfile "Maps\Тест\Карта.w3
 `ujapi.dll` must be next to `ujapi.exe`. The launcher waits for the game
 to exit and returns the game's exit code. The DLL writes what it changed
 to `ujapi.log`, next to itself.
+
+Settings are in `ujapi.ini` next to `ujapi.dll` (optional; a setting
+missing or not understood is its default):
+
+```ini
+[graphics]
+; native: the game's own Direct3D 8; d3d11: ours on Direct3D 11 (where
+; there's none of feature level 10.0 or later, the game's own);
+; vulkan: not made yet (the game's own).
+renderer=d3d11
+```
 
 Both files are 32-bit, like the game. The MinGW build links its runtime
 in statically; the C runtime is Windows' UCRT, which is built into
@@ -45,6 +58,13 @@ Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
 | Any character drawn: the game's other fonts | `src/hook/glyphs.cpp` |
 | Any character drawn: the system's fonts | `src/hook/sysfont.cpp` |
 | UTF-8 ↔ UTF-16 | `src/hook/text.cpp` |
+| Settings (`ujapi.ini`) | `src/hook/config.cpp` |
+| The renderer chosen: Game.dll's `Direct3DCreate8` | `src/hook/render.cpp` |
+| Direct3D 8 on Direct3D 11: the adapter, `CreateDevice` | `src/d3d11/direct3d.cpp` |
+| … the device's state (transforms, states, lights) | `src/d3d11/device.cpp` |
+| … textures, surfaces, buffers; pixel formats | `src/d3d11/resources.cpp` |
+| … drawing: states, buffers, textures, clear, Present | `src/d3d11/gpu.cpp` |
+| … the fixed-function pipeline as HLSL | `src/d3d11/ffp.cpp` |
 | Hooking the IAT, patching code (probes, detours), the log | `src/hook/patch.cpp` |
 | The test in a Windows VM | `tests/windows/` |
 
@@ -167,6 +187,58 @@ A character no font has is remembered (with its size) and not looked for
 again. No shaping or direction: Arabic letters stand alone, Hebrew goes
 left to right.
 
+### Direct3D 8 on Direct3D 11 (`src/d3d11/`)
+
+wc3-run's Direct3D 8 (its `src/win/d3d8`, on wgpu) in C++ on Direct3D
+11: the base the effects (shadows and the rest) are drawn on, as in
+wc3-run, without drawing the scene again.
+
+- `render.cpp`: Game.dll loads `d3d8.dll` and asks it for
+  `Direct3DCreate8` (`GetProcAddress`, hooked in Game.dll's imports). With
+  `renderer=d3d11` it gets ours, which first makes a Direct3D 11 device
+  (feature level 10.0 or later: the shaders need Shader Model 4) and finds
+  `d3dcompiler_47.dll`; without either, it calls the system's
+  `Direct3DCreate8` and the game draws as before.
+- `direct3d.cpp`: `IDirect3D8`. The adapter's name and IDs are the real
+  one's (DXGI); its modes are the display's; its caps are a
+  fixed-function device's, no shaders (wc3-run's), so the game draws with
+  vertex formats. `CreateDevice` sets the x87 to single precision, as
+  Direct3D 8 does without `D3DCREATE_FPU_PRESERVE` (the game's simulation
+  then computes as on any other player's machine).
+- `device.cpp`: `IDirect3DDevice8`, its state as Direct3D 8 keeps it
+  (render and texture stage states with their defaults, transforms,
+  lights, material, the stream and indices). Full screen is a window
+  without borders over its monitor (the display's mode is kept; the
+  picture is stretched over it).
+- `resources.cpp`: textures, surfaces, vertex and index buffers keep
+  their bytes in our memory; `Lock` gives the game a pointer to them.
+- `gpu.cpp`: each draw takes what it needs from the state (as wc3-run's
+  `snap`) and draws at once.
+  - A shader per vertex format and shading, made the first time a draw
+    needs it (`ffp.cpp`, compiled by `d3dcompiler_47.dll`); the states
+    (texture stages, lights, material, fog, alpha test) are constants it
+    branches on.
+  - Blend, depth, rasterizer and sampler states made once each, and set
+    only when they change (linear filtering is anisotropic, 16 times).
+  - A static vertex or index buffer is copied to the GPU at its first
+    draw after a `Lock`; a dynamic one's vertices and indices, and the
+    `…UP` draws', are copied into rings (32 and 8 MB); a fan becomes a
+    list (Direct3D 11 has none).
+  - Textures are copied at their first draw after an unlock: DXT as BC1,
+    BC2, BC3 when its size is whole 4x4 blocks, the rest as BGRA8.
+  - The picture is drawn into a texture of the game's back buffer size
+    and stretched onto the window at `Present` (no vsync in a window).
+  - A `Clear` of the whole back buffer is Direct3D 11's; of a part, a
+    triangle over it.
+- Direct3D 8's pixel centres are on integers, Direct3D 11's on halves:
+  vertices are moved half a pixel (pretransformed ones in pixels,
+  transformed ones by their clip position).
+
+Not done (logged when called; 1.26a doesn't call them in a game): render
+targets other than the back buffer, `CopyRects`, `UpdateTexture`,
+`GetFrontBuffer`, volume and cube textures, vertex and pixel shaders,
+gamma.
+
 ## Testing
 
 `tests/windows/run.sh [ujapi|plain]` tests in a Windows VM over SSH (host
@@ -184,4 +256,8 @@ Checked (2026-12-05, Windows 11, code page 1252, which has no Cyrillic):
 - `ujapi`: the map loads; the chat message `Привет, мир! Ёё ä € 中 😀` is
   sent and drawn as typed: Ё and € from the game's NIM, 中 from its CJK
   fonts, 😀 in color from Segoe UI Emoji.
-- Not checked yet: the map list in the menu (names from `FindFirstFileA`).
+- `ujapi` with `renderer=d3d11` (Parallels' Direct3D 11, feature level
+  11.0): the map, the menu and its scene look as with the game's own
+  Direct3D 8 (`renderer=native`), the minimap too.
+- Not checked yet: the map list in the menu (names from `FindFirstFileA`);
+  full screen.

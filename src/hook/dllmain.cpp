@@ -28,6 +28,7 @@ void changed_known() {
             game_done = true;
             change(m, "Game.dll", true);
             glyphs(m);
+            renderer(m);
         }
     }
 }
