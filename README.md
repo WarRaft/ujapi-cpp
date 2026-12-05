@@ -445,5 +445,9 @@ Checked (2026-12-05, Windows 11, code page 1252, which has no Cyrillic):
 - `RENDERER=vulkan VK_ICD=… WAIT=90 run.sh` (Dozen): BootyBay looks as
   with `renderer=d3d11`, the sun's shadows too; WildForestReflect's water
   mirrors the shore, the ship and the trees as on Direct3D 11.
+- The same with the AO texture drawn as the world's colour (red: ambient
+  occlusion, green: contact shadows), on Vulkan and on Direct3D 11: alike;
+  the trees, the gold mine, the town hall's walls occluded, contact
+  shadows at the footmen's feet and the trees' bases.
 - Not checked yet: Vulkan on a real GPU (its speed); the map list in the menu (names from `FindFirstFileA`);
   full screen.
