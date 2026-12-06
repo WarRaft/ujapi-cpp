@@ -1,74 +1,85 @@
 # ujapi-cpp
 
-A launcher for Warcraft III 1.26a on Windows that changes the game from
-inside: `ujapi.exe` starts the game's `war3.exe` with `ujapi.dll` loaded
-into it, and the DLL hooks the game's functions.
+A Warcraft III 1.26a launcher for Windows that changes the game from
+inside, pure C++ (made for UjAPI's author): `ujapi.exe` starts `war3.exe`
+with `ujapi.dll` loaded, and the DLL hooks the game. Done: paths and chat
+in any language, any character drawn (the game's other fonts, then the
+system's, colour emoji), the game's Direct3D 8 drawn by Direct3D 11 or
+Vulkan, the sun's shadows, water reflections, ambient occlusion and
+contact shadows (all wc3-run's, not RenderEdge's).
 
-- **Done:** paths in any language (maps and folders with Cyrillic names),
-  chat in any language, any character drawn (the game's other fonts, then
-  the system's, color emoji too), the game's Direct3D 8 drawn by Direct3D
-  11 or Vulkan, the sun's shadows, reflections on the water, ambient
-  occlusion and contact shadows (wc3-run's).
+## At a glance
 
-Only 1.26a (Game.dll 1.26.0.6401): the launcher refuses any other
-version, and the DLL checks the game's bytes before patching them.
+- **Run:** `ujapi.exe <game folder> [war3.exe's arguments...]` (e.g.
+  `ujapi.exe "C:\Games\Warcraft III" -window -loadfile
+  "Maps\Тест\Карта.w3m"`); `ujapi.dll` beside it; waits for the game and
+  returns its exit code; the DLL logs what it changed to `ujapi.log`
+  beside itself. Settings: `ujapi.ini` beside the DLL (optional).
+- **Build:** macOS/Linux `./build.sh` (MinGW-w64 i686,
+  `i686-w64-mingw32-g++`; `brew install mingw-w64`) → `build/ujapi.exe`,
+  `build/ujapi.dll`; Windows `cmake -B build -A Win32 && cmake --build
+  build --config Release`. Both 32-bit; MinGW's runtime static; the C
+  runtime is Windows' UCRT (built into 10 and 11; KB2999226 on 7/8.1).
+- **Release:** `./release.sh` builds and publishes `ujapi.exe`,
+  `ujapi.dll`, `ujapi.ini` as the next `v0.0.N`, tagged on the pushed HEAD.
+- **Shaders:** Vulkan's SPIR-V is made from Direct3D 11's HLSL: after
+  changing `src/d3d11/hlsl.cpp` run `tools/spirv.sh` (needs `glslang`) to
+  remake the committed `src/vk/spirv.h`. Vulkan headers in
+  `third_party/vulkan` (Khronos'); the loader `vulkan-1.dll` is the
+  system's, taken at run time.
+- **Test:** `tests/windows/run.sh` in the Windows VM (below).
+- **Related:** wc3-run (`src/win/d3d8`, `gpu.rs`, `game/view.rs`,
+  `game/glyphs.rs`, `fonts.rs`: the originals of everything drawn here).
 
-## Use
+## Rules
 
-```
-ujapi.exe <game folder> [war3.exe's arguments...]
-ujapi.exe "C:\Games\Warcraft III" -window -loadfile "Maps\Тест\Карта.w3m"
-```
+- **Only 1.26a** (Game.dll 1.26.0.6401): the launcher refuses any other
+  version, the DLL checks the game's bytes before patching.
+- **Changes through each module's import table** (war3.exe, Storm.dll,
+  Game.dll only): other modules (Miles, drivers, Windows' DLLs) behave as
+  usual.
+- **The same as wc3-run:** the renderer and every effect are wc3-run's
+  ported, drawn on the same Direct3D 8 base without drawing the scene
+  again.
+- **Nothing of the game's state changes:** the camera stays each player's;
+  the x87 is set to single precision at `CreateDevice` as Direct3D 8 does,
+  so the simulation computes as on any other machine; the registry keeps
+  the player's settings (`unitshadows` read as 0, never written).
+- **A setting missing or not understood is its default.**
 
-`ujapi.dll` must be next to `ujapi.exe`. The launcher waits for the game
-to exit and returns the game's exit code. The DLL writes what it changed
-to `ujapi.log`, next to itself.
+## Status
 
-Settings are in `ujapi.ini` next to `ujapi.dll` (optional; a setting
-missing or not understood is its default). The release has it with the
-defaults (the repository's `ujapi.ini`):
+- Not done in Direct3D 8 (logged when called; 1.26a doesn't call them in a
+  game): render targets other than the back buffer, `CopyRects`,
+  `UpdateTexture`, `GetFrontBuffer`, volume and cube textures, vertex and
+  pixel shaders, gamma. Vulkan draws no points.
+- No text shaping or direction: Arabic letters stand alone, Hebrew goes
+  left to right.
+- Not checked yet: Vulkan on a real GPU (speed); the menu's map list
+  (names from `FindFirstFileA`); full screen.
+
+## Reference: settings (`ujapi.ini`, the release's defaults)
 
 ```ini
 [graphics]
-; native: the game's own Direct3D 8; d3d11: ours on Direct3D 11 (where
-; there's none of feature level 10.0 or later, the game's own); vulkan:
-; ours on Vulkan 1.1 or later (where there's none, as d3d11).
+; native: the game's Direct3D 8; d3d11: ours (no feature level 10.0+: the
+; game's); vulkan: ours on Vulkan 1.1+ (none: as d3d11).
 renderer=d3d11
-; With d3d11 or vulkan: the sun's shadows of our own (1), or the game's (0).
+; With d3d11 or vulkan: our sun shadows (1) or the game's (0).
 shadows=1
 ; How much of the sun a shadow takes, 0 to 1.
 shadow_strength=0.5
-; With d3d11 or vulkan: reflections on the game's water (1) or none (0).
+; Reflections on the water (1) or none (0).
 reflections=1
-; With d3d11 or vulkan: ambient occlusion (1) or none (0).
+; Ambient occlusion (1) or none (0).
 ssao=1
-; With our shadows: contact shadows (1) or none (0), and how far towards
-; the sun they look, 8 to 64 world units.
+; With our shadows: contact shadows, and how far towards the sun they look
+; (8 to 64 world units).
 contact_shadows=1
 contact_shadow_length=32
 ```
 
-Both files are 32-bit, like the game. The MinGW build links its runtime
-in statically; the C runtime is Windows' UCRT, which is built into
-Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
-
-## Build
-
-- macOS or Linux: `./build.sh` (MinGW-w64 i686: `i686-w64-mingw32-g++`;
-  on macOS, `brew install mingw-w64`). Output: `build/ujapi.exe` and
-  `build/ujapi.dll`.
-- Windows: `cmake -B build -A Win32 && cmake --build build --config Release`.
-- A release: `./release.sh` builds and publishes `ujapi.exe`,
-  `ujapi.dll` and `ujapi.ini` on GitHub as the next version (`v0.0.N`), tagged on the
-  pushed HEAD.
-- Vulkan's shaders are SPIR-V made from the same HLSL as Direct3D 11's:
-  after changing `src/d3d11/hlsl.cpp`, `tools/spirv.sh` makes
-  `src/vk/spirv.h` again (it's committed; needs `glslang`, on macOS
-  `brew install glslang`). Vulkan's headers are in `third_party/vulkan`
-  (Khronos', Apache 2.0 / MIT); its loader, `vulkan-1.dll`, is the
-  system's, taken at run time.
-
-## Where things are
+## Reference: where things are
 
 | What | Where |
 |---|---|
@@ -100,7 +111,7 @@ Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
 | Hooking the IAT, patching code (probes, detours), the log | `src/hook/patch.cpp` |
 | The test in a Windows VM | `tests/windows/` |
 
-### The launcher (`src/launcher/main.cpp`)
+## Reference: the launcher (`src/launcher/main.cpp`)
 
 1. Checks that the folder has `war3.exe` and `Game.dll`, and that
    Game.dll's file version is 1.26.0.6401.
@@ -115,7 +126,7 @@ Windows 10 and 11 (on 7 and 8.1, it's the KB2999226 update).
    `LoadLibraryW`), puts the entry point's two bytes back and resumes the
    game.
 
-### The DLL's start (`src/hook/dllmain.cpp`)
+## Reference: The DLL's start (`src/hook/dllmain.cpp`)
 
 On load, the DLL changes war3.exe and Storm.dll. war3.exe loads Game.dll
 with `LoadLibraryA`, which is ours by then (`paths.cpp`): Game.dll is
@@ -125,7 +136,7 @@ module's import table (IAT), so they apply only to these three modules.
 Other modules (Miles, drivers, Windows' own DLLs) keep their usual
 behavior.
 
-### Paths in any language (`src/hook/paths.cpp`)
+## Reference: Paths in any language (`src/hook/paths.cpp`)
 
 The game's own strings are UTF-8, but it passes paths to Windows' A
 functions, which read them in the system's code page. On a system whose
@@ -153,7 +164,7 @@ when it has none.
 Not changed: `CreateProcessA`, `ShellExecuteA`, `GetOpenFileNameA` (the
 game doesn't use them for maps), the registry.
 
-### Chat in any language (`src/hook/chat.cpp`)
+## Reference: Chat in any language (`src/hook/chat.cpp`)
 
 The game's window is ANSI. A typed character arrives as `WM_CHAR` with a
 byte in the system's code page; a character that the code page doesn't
@@ -179,7 +190,7 @@ UTF-8 of it.
   and goes on to the tables (+0x6c6b86), so a `WM_CHAR` from anywhere
   else is handled the game's own way.
 
-### Any character drawn (`src/hook/glyphs.cpp`, `src/hook/sysfont.cpp`)
+## Reference: Any character drawn (`src/hook/glyphs.cpp`, `src/hook/sysfont.cpp`)
 
 The same as wc3-run's `game/glyphs.rs` and `fonts.rs`. The game draws
 text with FreeType, inside Game.dll. A glyph not yet in a font's cache
@@ -219,7 +230,7 @@ A character no font has is remembered (with its size) and not looked for
 again. No shaping or direction: Arabic letters stand alone, Hebrew goes
 left to right.
 
-### Direct3D 8 on Direct3D 11 (`src/d3d11/`)
+## Reference: Direct3D 8 on Direct3D 11 (`src/d3d11/`)
 
 wc3-run's Direct3D 8 (its `src/win/d3d8`, on wgpu) in C++ on Direct3D
 11: the base the effects (shadows and the rest) are drawn on, as in
@@ -274,12 +285,7 @@ wc3-run, without drawing the scene again.
   vertices are moved half a pixel (pretransformed ones in pixels,
   transformed ones by their clip position).
 
-Not done (logged when called; 1.26a doesn't call them in a game): render
-targets other than the back buffer, `CopyRects`, `UpdateTexture`,
-`GetFrontBuffer`, volume and cube textures, vertex and pixel shaders,
-gamma.
-
-### Direct3D 8 on Vulkan (`src/vk/`)
+## Reference: Direct3D 8 on Vulkan (`src/vk/`)
 
 With `renderer=vulkan`: the same Direct3D 8 (`direct3d.cpp`,
 `device.cpp`, `resources.cpp`, `frame.cpp`), drawn by Vulkan (`vk.cpp`)
@@ -314,7 +320,7 @@ Direct3D 11 draws, as with `renderer=d3d11`.
 - Points aren't drawn (a point's size is the shader's to say in Vulkan;
   1.26a draws none in a game).
 
-### The sun's shadows (`src/d3d11/gpu.cpp`, `hlsl.cpp`, `src/vk/vk.cpp`, `src/hook/render.cpp`)
+## Reference: The sun's shadows (`src/d3d11/gpu.cpp`, `hlsl.cpp`, `src/vk/vk.cpp`, `src/hook/render.cpp`)
 
 wc3-run's (its `gpu.rs` and `game/view.rs`), with `renderer=d3d11` or
 `vulkan` and `shadows=1`.
@@ -351,7 +357,7 @@ wc3-run's (its `gpu.rs` and `game/view.rs`), with `renderer=d3d11` or
   trees beside the picture still shadow the ground in it. The camera is
   each player's own: nothing of the game's state changes.
 
-### Reflections on the water (`src/d3d11/gpu.cpp`, `hlsl.cpp`, `src/vk/vk.cpp`, `src/hook/stages.cpp`)
+## Reference: Reflections on the water (`src/d3d11/gpu.cpp`, `hlsl.cpp`, `src/vk/vk.cpp`, `src/hook/stages.cpp`)
 
 wc3-run's, with `renderer=d3d11` or `vulkan` and `reflections=1`.
 
@@ -377,7 +383,7 @@ wc3-run's, with `renderer=d3d11` or `vulkan` and `reflections=1`.
 - The game's camera looks down at 56 degrees: the water mirrors only
   what's tall and near its edge; a low camera (cinematics) shows more.
 
-### Ambient occlusion and contact shadows (`src/d3d11/gpu.cpp`, `hlsl.cpp`, `src/vk/vk.cpp`)
+## Reference: Ambient occlusion and contact shadows (`src/d3d11/gpu.cpp`, `hlsl.cpp`, `src/vk/vk.cpp`)
 
 wc3-run's, with `renderer=d3d11` or `vulkan`; `ssao=1`,
 `contact_shadows=1` (that one with our shadows).
@@ -403,7 +409,7 @@ wc3-run's, with `renderer=d3d11` or `vulkan`; `ssao=1`,
 - Both are subtle by day (the game's sky light is weak); the world's draws
   read both in one sample.
 
-## Testing
+## Reference: testing
 
 `tests/windows/run.sh [ujapi|plain]` tests in a Windows VM over SSH (host
 `wc3vm`, the game in `C:\Games\WC3`, `C:\Games\shot.ps1` for screenshots).
@@ -453,5 +459,3 @@ Checked (2026-12-05, Windows 11, code page 1252, which has no Cyrillic):
   occlusion, green: contact shadows), on Vulkan and on Direct3D 11: alike;
   the trees, the gold mine, the town hall's walls occluded, contact
   shadows at the footmen's feet and the trees' bases.
-- Not checked yet: Vulkan on a real GPU (its speed); the map list in the menu (names from `FindFirstFileA`);
-  full screen.
