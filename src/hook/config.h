@@ -1,4 +1,5 @@
-// Settings: ujapi.ini next to ujapi.dll, section [graphics]. A setting
+// Settings: ujapi.ini next to ujapi.dll, sections [graphics] and
+// [loading]. A setting
 // missing or not understood is its default.
 #pragma once
 
@@ -31,6 +32,18 @@ struct Config {
     // units (32).
     bool contact_shadows = true;
     float contact_shadow_length = 32.0f;
+
+    // [loading] (src/load): each 1|0 (1), a part of a map's loading made
+    // faster, or the game's own way.
+    bool loading_strings = true;
+    bool loading_fields = true;
+    bool loading_pictures = true;
+    bool loading_normals = true;
+    bool loading_silence = true;
+    // vsync waited for while a map loads (0: not).
+    bool loading_vsync = false;
+    // check=1|0 (0): ours compared with the game's, the log says.
+    bool loading_check = false;
 };
 
 const Config &config();

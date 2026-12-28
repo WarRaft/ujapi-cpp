@@ -24,7 +24,9 @@ void *import(HMODULE module, const char *dll, const char *name, void *hook) {
         auto names = d->OriginalFirstThunk ? reinterpret_cast<IMAGE_THUNK_DATA *>(base + d->OriginalFirstThunk) : nullptr;
         for (size_t i = 0; iat[i].u1.Function; i++) {
             bool found;
-            if (names) {
+            if (names && HIWORD(reinterpret_cast<uintptr_t>(name)) == 0) {
+                found = IMAGE_SNAP_BY_ORDINAL(names[i].u1.Ordinal) && IMAGE_ORDINAL(names[i].u1.Ordinal) == reinterpret_cast<uintptr_t>(name);
+            } else if (names) {
                 found = !IMAGE_SNAP_BY_ORDINAL(names[i].u1.Ordinal) &&
                         std::strcmp(reinterpret_cast<IMAGE_IMPORT_BY_NAME *>(base + names[i].u1.AddressOfData)->Name, name) == 0;
             } else {

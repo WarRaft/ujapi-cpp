@@ -862,7 +862,8 @@ Obj *Vk::texture(Texture *t) {
     std::vector<const uint8_t *> data;
     std::vector<UINT> bytes, rows;
     px.reserve(t->levels.size());
-    for (const Level &l : t->levels) {
+    for (Level &l : t->levels) {
+        l.ready();
         if (f == VK_FORMAT_B8G8R8A8_UNORM) {
             px.push_back(to_bgra(t->fmt, l.w, l.h, l.pitch, l.mem.data()));
             if (t->fog && shadows_on) {

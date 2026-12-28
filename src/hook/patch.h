@@ -8,7 +8,8 @@
 
 namespace ujapi {
 
-// Points `module`'s import of `dll`!`name` at `hook`; the function it called
+// Points `module`'s import of `dll`!`name` (or its number, as
+// MAKEINTRESOURCEA gives it) at `hook`; the function it called
 // before, or nullptr when the module doesn't import it.
 void *import(HMODULE module, const char *dll, const char *name, void *hook);
 

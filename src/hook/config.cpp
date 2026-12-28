@@ -19,9 +19,9 @@ std::wstring ini_path() {
     return p.substr(0, p.find_last_of(L'\\') + 1) + L"ujapi.ini";
 }
 
-std::wstring text(const std::wstring &ini, const wchar_t *key) {
+std::wstring text(const std::wstring &ini, const wchar_t *key, const wchar_t *section = L"graphics") {
     wchar_t v[256];
-    GetPrivateProfileStringW(L"graphics", key, L"", v, 256, ini.c_str());
+    GetPrivateProfileStringW(section, key, L"", v, 256, ini.c_str());
     return v;
 }
 
@@ -59,8 +59,8 @@ const Config &config() {
     } else if (rf == L"1") {
         c.reflections = true;
     }
-    auto flag = [&](const wchar_t *key, bool &out) {
-        std::wstring v = text(ini, key);
+    auto flag = [&](const wchar_t *key, bool &out, const wchar_t *section = L"graphics") {
+        std::wstring v = text(ini, key, section);
         if (v == L"0") {
             out = false;
         } else if (v == L"1") {
@@ -81,6 +81,13 @@ const Config &config() {
     flag(L"ssao", c.ssao);
     flag(L"contact_shadows", c.contact_shadows);
     number(L"contact_shadow_length", 8, 64, c.contact_shadow_length);
+    flag(L"strings", c.loading_strings, L"loading");
+    flag(L"fields", c.loading_fields, L"loading");
+    flag(L"pictures", c.loading_pictures, L"loading");
+    flag(L"normals", c.loading_normals, L"loading");
+    flag(L"silence", c.loading_silence, L"loading");
+    flag(L"vsync", c.loading_vsync, L"loading");
+    flag(L"check", c.loading_check, L"loading");
     log("config: renderer=%s shadows=%d shadow_strength=%.2f reflections=%d ssao=%d contact_shadows=%d contact_shadow_length=%.0f",
         name(c.renderer), c.shadows ? 1 : 0, c.shadow_strength, c.reflections ? 1 : 0, c.ssao ? 1 : 0, c.contact_shadows ? 1 : 0,
         c.contact_shadow_length);

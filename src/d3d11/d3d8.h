@@ -13,6 +13,8 @@
 #include <d3d11.h>
 #include <dxgi.h>
 
+#include "../load/pictures.h"
+
 #include <cstdint>
 #include <map>
 #include <string>
@@ -35,6 +37,15 @@ class Device;
 struct Level {
     std::vector<uint8_t> mem;
     UINT pitch = 0, w = 0, h = 0;
+    // A picture a thread is putting in `mem` (src/load/pictures.cpp): waited
+    // for before `mem` is read, written or freed.
+    std::shared_ptr<load::Picture> picture;
+    void ready() {
+        if (picture) {
+            load::wait(*picture);
+            picture = nullptr;
+        }
+    }
 };
 
 // Bytes a pixel (0: DXT, blocks of 4x4), a DXT block's bytes.

@@ -3,8 +3,10 @@
 // camera, the sun, the ground's bounds) and what it draws before the
 // picture (plan); the same for every renderer (frame.h's Backend).
 #include "frame.h"
+#include "../hook/config.h"
 #include "../hook/patch.h"
 #include "../hook/stages.h"
+#include "../load/load.h"
 
 #include <algorithm>
 #include <cfloat>
@@ -733,7 +735,10 @@ void Device::clear(DWORD count, const D3DRECT *rects, DWORD flags, D3DCOLOR argb
 
 void Device::present() {
     if (gpu) {
-        gpu->present(!params.Windowed && params.FullScreen_PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE);
+        // While a map loads every step of its bar is a whole picture shown:
+        // waiting for the screen each time would be much of the loading.
+        bool vsync = !params.Windowed && params.FullScreen_PresentationInterval != D3DPRESENT_INTERVAL_IMMEDIATE;
+        gpu->present(vsync && (config().loading_vsync || !load::loading()));
     }
 }
 

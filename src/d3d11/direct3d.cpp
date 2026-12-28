@@ -194,6 +194,7 @@ class Direct3D final : public IDirect3D8 {
 
     // The parameters the game gave filled as the device made them.
     static Device *done(Device *d, D3DPRESENT_PARAMETERS *p) {
+        load::renderer_is_ours();
         if (p->BackBufferWidth == 0 || p->BackBufferHeight == 0) {
             p->BackBufferWidth = d->width;
             p->BackBufferHeight = d->height;

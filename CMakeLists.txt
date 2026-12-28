@@ -35,6 +35,13 @@ add_library(ujapi_dll SHARED
     src/hook/config.cpp
     src/hook/render.cpp
     src/hook/stages.cpp
+    src/load/load.cpp
+    src/load/strings.cpp
+    src/load/fields.cpp
+    src/load/pictures.cpp
+    src/load/jpeg.cpp
+    src/load/normals.cpp
+    src/load/silence.cpp
     src/d3d11/direct3d.cpp
     src/d3d11/device.cpp
     src/d3d11/resources.cpp

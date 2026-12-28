@@ -986,7 +986,8 @@ ID3D11ShaderResourceView *Gpu::texture(Texture *t) {
     }
     ID3D11Texture2D *tex = static_cast<ID3D11Texture2D *>(t->gpu);
     for (UINT i = 0; i < t->levels.size(); i++) {
-        const Level &l = t->levels[i];
+        Level &l = t->levels[i];
+        l.ready();
         if (f == DXGI_FORMAT_B8G8R8A8_UNORM) {
             std::vector<uint8_t> px = to_bgra(t->fmt, l.w, l.h, l.pitch, l.mem.data());
             if (t->fog && shadows_on) {

@@ -6,7 +6,8 @@ with `ujapi.dll` loaded, and the DLL hooks the game. Done: paths and chat
 in any language, any character drawn (the game's other fonts, then the
 system's, colour emoji), the game's Direct3D 8 drawn by Direct3D 11 or
 Vulkan, the sun's shadows, water reflections, ambient occlusion and
-contact shadows (all wc3-run's, not RenderEdge's).
+contact shadows (all wc3-run's, not RenderEdge's), a map loaded faster
+(`docs/loading.md`).
 
 ## At a glance
 
@@ -36,7 +37,7 @@ contact shadows (all wc3-run's, not RenderEdge's).
 - **Only 1.26a** (Game.dll 1.26.0.6401): the launcher refuses any other
   version, the DLL checks the game's bytes before patching.
 - **Changes through each module's import table** (war3.exe, Storm.dll,
-  Game.dll only): other modules (Miles, drivers, Windows' DLLs) behave as
+  Game.dll only), and at checked bytes of Game.dll's code: other modules (Miles, drivers, Windows' DLLs) behave as
   usual.
 - **The same as wc3-run:** the renderer and every effect are wc3-run's
   ported, drawn on the same Direct3D 8 base without drawing the scene
@@ -62,6 +63,8 @@ contact shadows (all wc3-run's, not RenderEdge's).
   (names from `FindFirstFileA`); full screen.
 
 ## Reference: settings (`ujapi.ini`, the release's defaults)
+
+`[loading]`, a map loaded faster: [docs/loading.md](docs/loading.md).
 
 ```ini
 [graphics]

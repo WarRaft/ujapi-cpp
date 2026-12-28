@@ -70,6 +70,11 @@ Level level(D3DFORMAT f, UINT w, UINT h) {
 namespace {
 
 void lock(Level &l, D3DFORMAT fmt, D3DLOCKED_RECT *locked, const RECT *rect) {
+    l.ready();
+    // (The game locks a whole level by its rectangle.)
+    if (!rect || (rect->left == 0 && rect->top == 0 && rect->right == static_cast<LONG>(l.w) && rect->bottom == static_cast<LONG>(l.h))) {
+        l.picture = load::picture_for(l.mem.data(), l.w, l.h, fmt);
+    }
     UINT at = 0;
     if (rect) {
         Format k;
@@ -122,6 +127,9 @@ Texture::Texture(Device *d, UINT w, UINT h, UINT n, DWORD usage, D3DFORMAT fmt) 
 }
 
 Texture::~Texture() {
+    for (Level &l : levels) {
+        l.ready();
+    }
     if (view) {
         view->Release();
     }

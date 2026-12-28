@@ -1,6 +1,7 @@
 // ujapi.dll: loaded into war3.exe by ujapi.exe at the game's entry point,
 // before its own code runs (Storm.dll is loaded, Game.dll not yet: war3.exe
 // loads it with LoadLibraryA, which is ours by then).
+#include "../load/load.h"
 #include "hook.h"
 #include "patch.h"
 
@@ -29,6 +30,7 @@ void changed_known() {
             change(m, "Game.dll", true);
             glyphs(m);
             renderer(m);
+            load::install(m);
         }
     }
 }
