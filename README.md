@@ -45,6 +45,9 @@ contact shadows (all wc3-run's, not RenderEdge's).
   the x87 is set to single precision at `CreateDevice` as Direct3D 8 does,
   so the simulation computes as on any other machine; the registry keeps
   the player's settings (`unitshadows` read as 0, never written).
+- **A map writes no programs:** what the game writes, moves or deletes is
+  only in its folder, never a library, a program or an archive
+  (`paths.cpp`, `writable`; wc3-run's `src/win/fs.rs`).
 - **A setting missing or not understood is its default.**
 
 ## Status
@@ -160,6 +163,14 @@ an old file) and is read in the system's code page, as Windows would have
 read it (`text.cpp`). A name found that is longer than the A structure
 holds (260 bytes of UTF-8) is given as its short 8.3 name, or skipped
 when it has none.
+
+The same functions guard what's written (`writable`). `PreloadGenEnd`
+gives a map a file of any name and text, and Miles loads every `.mix`,
+`.asi`, `.m3d` and `.flt` in the game's folder as a library: a map could
+run its own code at the game's next start. So a file is made, moved or
+deleted only in the game's folder, and never with an extension Windows
+runs or the game loads; the refused name is in `ujapi.log`, the game gets
+ERROR_ACCESS_DENIED. A `.mix` that's already there is loaded as before.
 
 Not changed: `CreateProcessA`, `ShellExecuteA`, `GetOpenFileNameA` (the
 game doesn't use them for maps), the registry.
